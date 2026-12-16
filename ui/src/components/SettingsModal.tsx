@@ -491,7 +491,7 @@ export function SettingsModal({
               <div className="card">
                 <div className="card-title">
                   <span>关于 PerfInject Desktop</span>
-                  <span className="pill green mono">v{appVersion || "1.0.9"}</span>
+                  <span className="pill green mono">v{appVersion || "1.0.11"}</span>
                 </div>
                 <p style={{ color: "var(--text-2)", margin: "0 0 10px" }}>
                   面向长周期性能剖析（如 10 小时任务局部飙升归因）的轻量级 eBPF 热注入、健康度防抢占看护、火焰图看板与 AI MCP 桌面工具。

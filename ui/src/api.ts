@@ -451,9 +451,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ sessionId, ...(opts ?? {}) }),
     }),
-  deleteSession: (sessionId: string) =>
-    request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
-      method: "DELETE",
+  deleteSession: (sessionId: string, hostId?: string) =>
+    request<{ ok: boolean; deletedSlices?: number }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}${hostId ? `?hostId=${encodeURIComponent(hostId)}` : ""}`,
+      { method: "DELETE" }
+    ),
+  cleanupStoppedSessions: (hostId?: string) =>
+    request<{ ok: boolean; cleanedSessionIds: string[]; deletedSlices: number }>("/api/sessions/cleanup-stopped", {
+      method: "POST",
+      body: JSON.stringify(hostId ? { hostId } : {}),
     }),
   getAutoRules: () => request<{ rules: AutoScriptRule[] }>("/api/auto-rules"),
   getHealthGuard: () =>

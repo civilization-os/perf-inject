@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, session, utilityProcess } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, session, shell, Tray, utilityProcess } from "electron";
 import type { ProxyConfig, UtilityProcess } from "electron";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -67,9 +67,12 @@ function readInitialProxy() {
 app.setName(APP_NAME);
 
 let mainWindow: BrowserWindow | null = null;
+let tray: Tray | null = null;
 let coreProcess: UtilityProcess | null = null;
 let corePort = DEFAULT_PORT;
 let isShuttingDown = false;
+let forceQuit = false;
+let shownTrayHint = false;
 const authToken = crypto.randomBytes(24).toString("hex");
 
 const hasLock = app.requestSingleInstanceLock();
@@ -168,6 +171,70 @@ function attachTokenInjector(port: number) {
   );
 }
 
+function showMainWindow() {
+  if (!mainWindow) {
+    createMainWindow(corePort);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
+}
+
+function createSystemTray(port: number) {
+  if (tray) return;
+  const icoPath = app.isPackaged
+    ? path.join(process.resourcesPath, "icon.ico")
+    : path.resolve(__dirname, "..", "desktop", "resources", "icon.ico");
+  const pngPath = app.isPackaged
+    ? path.join(process.resourcesPath, "icon.png")
+    : path.resolve(__dirname, "..", "desktop", "resources", "icon.png");
+
+  const chosen = fs.existsSync(icoPath) ? icoPath : pngPath;
+  let trayImage = nativeImage.createFromPath(chosen);
+  if (process.platform === "win32" && !chosen.endsWith(".ico")) {
+    trayImage = trayImage.resize({ width: 16, height: 16 });
+  }
+
+  tray = new Tray(trayImage);
+  tray.setToolTip(`PerfInject Desktop v${app.getVersion()} · eBPF 采集与 MCP 运行中 (:${port})`);
+
+  const contextMenu = Menu.buildFromTemplate([
+    {
+      label: `PerfInject Desktop v${app.getVersion()} (:${port})`,
+      enabled: false,
+    },
+    { type: "separator" },
+    {
+      label: "打开主工作台",
+      click: () => showMainWindow(),
+    },
+    {
+      label: "隐藏到后台持续采集",
+      click: () => mainWindow?.hide(),
+    },
+    {
+      label: "打开本地数据与分片目录",
+      click: () => {
+        fs.mkdirSync(DATA_DIR, { recursive: true });
+        void shell.openPath(DATA_DIR);
+      },
+    },
+    { type: "separator" },
+    {
+      label: "退出 PerfInject Desktop",
+      click: () => {
+        forceQuit = true;
+        app.quit();
+      },
+    },
+  ]);
+
+  tray.setContextMenu(contextMenu);
+  tray.on("click", () => showMainWindow());
+  tray.on("double-click", () => showMainWindow());
+}
+
 function createMainWindow(port: number) {
   const preloadPath = path.join(__dirname, "preload.cjs");
   const iconPath = app.isPackaged
@@ -198,6 +265,23 @@ function createMainWindow(port: number) {
   });
 
   mainWindow.loadURL(`http://127.0.0.1:${port}/`);
+  mainWindow.on("close", (ev) => {
+    if (!forceQuit && tray) {
+      ev.preventDefault();
+      mainWindow?.hide();
+      if (!shownTrayHint && process.platform === "win32") {
+        shownTrayHint = true;
+        try {
+          tray.displayBalloon({
+            title: "PerfInject 已最小化到托盘",
+            content: "eBPF 持续采集与 MCP 服务仍在后台运行，点击右下角图标可随时恢复窗口。",
+          });
+        } catch {
+          // ignore
+        }
+      }
+    }
+  });
   mainWindow.on("closed", () => {
     mainWindow = null;
   });
@@ -251,6 +335,7 @@ app.whenReady().then(async () => {
     const port = await startCoreDaemon();
     writeRuntimeState(port, authToken);
     attachTokenInjector(port);
+    createSystemTray(port);
     createMainWindow(port);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -261,8 +346,15 @@ app.whenReady().then(async () => {
 });
 
 app.on("before-quit", () => {
+  forceQuit = true;
   if (isShuttingDown) return;
   isShuttingDown = true;
+  try {
+    tray?.destroy();
+    tray = null;
+  } catch {
+    // ignore
+  }
   clearRuntimeState();
   try {
     coreProcess?.postMessage({ type: "shutdown" });
@@ -279,7 +371,7 @@ app.on("before-quit", () => {
 });
 
 app.on("window-all-closed", () => {
-  if (process.platform !== "darwin") {
+  if (forceQuit && process.platform !== "darwin") {
     app.quit();
   }
 });

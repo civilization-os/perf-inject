@@ -16,6 +16,8 @@ files:
 extraResources:
   - from: desktop/resources/icon.png
     to: icon.png
+  - from: desktop/resources/icon.ico
+    to: icon.ico
   - from: bundles
     to: bundles
 

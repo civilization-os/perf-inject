@@ -951,6 +951,21 @@ export class EbpfInjector {
     return deleted;
   }
 
+  public deleteStoppedSessions(hostId?: string): string[] {
+    const removed: string[] = [];
+    for (const [id, sess] of this.sessions.entries()) {
+      if (hostId && sess.hostId !== hostId) continue;
+      if (sess.status === "stopped" || sess.status === "tripped") {
+        this.sessions.delete(id);
+        removed.push(id);
+      }
+    }
+    if (removed.length > 0) {
+      savePersistedSessions(this.listSessions());
+    }
+    return removed;
+  }
+
   private async resolveSessionProcessLanguages(req: InjectionRequest): Promise<SessionProcessLanguage[]> {
     const cached = this.cachedContainers.get(req.hostId) ?? [];
     const matched: SessionProcessLanguage[] = [];

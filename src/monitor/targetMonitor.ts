@@ -964,6 +964,61 @@ export class TargetMonitor {
     return this.slicesRootDir;
   }
 
+  public deleteSessionData(sessionId: string, hostId?: string): number {
+    let deletedSlices = 0;
+    const affectedHosts = new Set<string>();
+
+    for (const id of [...this.sliceOrder]) {
+      const sl = this.slicesById.get(id);
+      if (!sl) continue;
+      if (sl.summary.sessionId !== sessionId) continue;
+      if (hostId && sl.summary.hostId !== hostId) continue;
+      this.slicesById.delete(id);
+      affectedHosts.add(sl.summary.hostId);
+      deletedSlices += 1;
+    }
+    this.sliceOrder = this.sliceOrder.filter((id) => this.slicesById.has(id));
+    this.metrics = this.metrics.filter(
+      (m) => !(m.sessionId === sessionId && (!hostId || m.hostId === hostId))
+    );
+
+    for (const [winId, win] of this.spikeWindows.entries()) {
+      if (win.sessionId === sessionId && (!hostId || win.hostId === hostId)) {
+        this.spikeWindows.delete(winId);
+        this.spikeConclusions.delete(winId);
+      }
+    }
+    for (const key of this.consolidatedConclusions.keys()) {
+      if (key.endsWith(`::${sessionId}`) && (!hostId || key.startsWith(`${hostId}::`))) {
+        this.consolidatedConclusions.delete(key);
+      }
+    }
+    this.sessionSliceDurationSec.delete(sessionId);
+
+    const safeSess = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const hostsToScan = hostId ? [hostId] : Array.from(affectedHosts);
+    if (hostsToScan.length === 0 && fs.existsSync(this.slicesRootDir)) {
+      for (const hDir of fs.readdirSync(this.slicesRootDir)) {
+        const sessDir = path.join(this.slicesRootDir, hDir, safeSess);
+        if (fs.existsSync(sessDir)) {
+          fs.rmSync(sessDir, { recursive: true, force: true });
+        }
+      }
+    } else {
+      for (const h of hostsToScan) {
+        const safeHost = h.replace(/[^a-zA-Z0-9._-]/g, "_");
+        const sessDir = path.join(this.slicesRootDir, safeHost, safeSess);
+        if (fs.existsSync(sessDir)) {
+          fs.rmSync(sessDir, { recursive: true, force: true });
+        }
+      }
+    }
+
+    this.persistConclusionsToDisk();
+    this.persistSpikesToDisk();
+    return deletedSlices;
+  }
+
   public resetHost(hostId?: string) {
     if (!hostId) {
       this.metrics = [];

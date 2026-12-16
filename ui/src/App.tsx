@@ -19,6 +19,7 @@ import {
   Square,
   Terminal,
   Trash2,
+  X,
 } from "lucide-react";
 import {
   Area,
@@ -118,6 +119,12 @@ export default function App() {
   const [mcpOpen, setMcpOpen] = useState(false);
   const [busyMsg, setBusyMsg] = useState("");
   const [errorMsg, setErrorMsg] = useState("");
+  const [confirmDialog, setConfirmDialog] = useState<{
+    title: string;
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => Promise<void>;
+  } | null>(null);
   const [showAddHost, setShowAddHost] = useState(false);
   const [newHost, setNewHost] = useState({
     name: "",
@@ -1006,12 +1013,12 @@ export default function App() {
               <>
                 {monitorSessions.length > 0 && (
                   <section className="card" style={{ padding: "10px 14px" }}>
-                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
-                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-                        <span style={{ fontSize: 12, fontWeight: 600 }}>注入会话隔离：</span>
+                    <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap", flex: 1, minWidth: 260 }}>
+                        <span style={{ fontSize: 12, fontWeight: 600, whiteSpace: "nowrap" }}>注入会话隔离：</span>
                         <span className="pill green mono">活跃 {monitorSessions.filter((s) => s.isActive).length}</span>
                         <span className="pill blue mono">历史停止 {monitorSessions.filter((s) => !s.isActive).length}</span>
-                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginLeft: 4 }}>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", maxHeight: 84, overflowY: "auto", paddingRight: 4 }}>
                           {monitorSessions.map((ms) => (
                             <button
                               key={ms.id}
@@ -1035,37 +1042,81 @@ export default function App() {
                           ))}
                         </div>
                       </div>
-                      {currentMonitorSession && currentMonitorSession.inInjector && (
-                        <div style={{ display: "inline-flex", gap: 6 }}>
-                          {currentMonitorSession.isActive ? (
-                            <button
-                              className="btn btn-danger"
-                              style={{ padding: "3px 10px", whiteSpace: "nowrap" }}
-                              onClick={() =>
-                                void runAction(`正在停止会话 ${currentMonitorSession.id}...`, async () => {
-                                  await api.stopInject(currentMonitorSession.id);
+                      <div style={{ display: "inline-flex", gap: 6, flexWrap: "wrap", alignItems: "center" }}>
+                        {currentMonitorSession && currentMonitorSession.isActive && currentMonitorSession.inInjector && (
+                          <button
+                            className="btn btn-danger"
+                            style={{ padding: "3px 10px", whiteSpace: "nowrap" }}
+                            onClick={() =>
+                              void runAction(`正在停止会话 ${currentMonitorSession.id}...`, async () => {
+                                await api.stopInject(currentMonitorSession.id);
+                                await syncTelemetry(selectedHostId);
+                              })
+                            }
+                          >
+                            <Square size={11} /> 停止此会话
+                          </button>
+                        )}
+                        {currentMonitorSession && !currentMonitorSession.isActive && currentMonitorSession.inInjector && (
+                          <button
+                            className="btn btn-primary"
+                            style={{ padding: "3px 10px", whiteSpace: "nowrap" }}
+                            onClick={() =>
+                              void runAction(`正在重启会话 ${currentMonitorSession.id}...`, async () => {
+                                await api.restartInject(currentMonitorSession.id, { reportIntervalSec, sliceDurationSec });
+                                await syncTelemetry(selectedHostId);
+                              })
+                            }
+                          >
+                            <Play size={11} /> 重新启动
+                          </button>
+                        )}
+                        {currentMonitorSession && !currentMonitorSession.isActive && (
+                          <button
+                            className="btn"
+                            style={{ padding: "3px 9px", whiteSpace: "nowrap", color: "var(--danger)" }}
+                            onClick={() =>
+                              setConfirmDialog({
+                                title: "确认删除此历史会话",
+                                message: `确定删除会话 ${currentMonitorSession.id}（${currentMonitorSession.label}）吗？将同时清理本机已保存的 ${currentMonitorSession.sliceCount} 个时间分片与分析结论，不会影响目标 Linux 服务器。`,
+                                confirmLabel: "确认删除",
+                                onConfirm: async () => {
+                                  await api.deleteSession(currentMonitorSession.id, selectedHostId);
+                                  setSelectedSessionFilter("");
+                                  setSelectedSliceId("latest");
+                                  setSelectedSpikeId(undefined);
                                   await syncTelemetry(selectedHostId);
-                                })
-                              }
-                            >
-                              <Square size={11} /> 停止此会话
-                            </button>
-                          ) : (
-                            <button
-                              className="btn btn-primary"
-                              style={{ padding: "3px 10px", whiteSpace: "nowrap" }}
-                              onClick={() =>
-                                void runAction(`正在重启会话 ${currentMonitorSession.id}...`, async () => {
-                                  await api.restartInject(currentMonitorSession.id, { reportIntervalSec, sliceDurationSec });
+                                },
+                              })
+                            }
+                          >
+                            <Trash2 size={11} /> 删除此会话
+                          </button>
+                        )}
+                        {monitorSessions.some((s) => !s.isActive) && (
+                          <button
+                            className="btn btn-danger"
+                            style={{ padding: "3px 9px", whiteSpace: "nowrap" }}
+                            onClick={() => {
+                              const stoppedCount = monitorSessions.filter((s) => !s.isActive).length;
+                              setConfirmDialog({
+                                title: "确认清理全部已停止会话",
+                                message: `当前主机共有 ${stoppedCount} 个已停止的历史会话。确认清理后，将一并删除这些历史会话的记录与本机时间分片（正在运行的活跃会话不受影响）。`,
+                                confirmLabel: `清理 ${stoppedCount} 个已停会话`,
+                                onConfirm: async () => {
+                                  await api.cleanupStoppedSessions(selectedHostId);
+                                  setSelectedSessionFilter("");
+                                  setSelectedSliceId("latest");
+                                  setSelectedSpikeId(undefined);
                                   await syncTelemetry(selectedHostId);
-                                })
-                              }
-                            >
-                              <Play size={11} /> 重新启动
-                            </button>
-                          )}
-                        </div>
-                      )}
+                                },
+                              });
+                            }}
+                          >
+                            <Trash2 size={11} /> 清理已停 ({monitorSessions.filter((s) => !s.isActive).length})
+                          </button>
+                        )}
+                      </div>
                     </div>
                   </section>
                 )}
@@ -1624,9 +1675,30 @@ export default function App() {
                     <section className="card">
                       <div className="card-title">
                         <span>注入会话管理</span>
-                        <div style={{ display: "inline-flex", gap: 6 }}>
+                        <div style={{ display: "inline-flex", gap: 6, alignItems: "center", flexWrap: "wrap" }}>
                           <span className="pill green mono">活跃 {activeSessionsForHost.length}</span>
                           <span className="pill blue mono">已停 {sortedSessionsForHost.length - activeSessionsForHost.length}</span>
+                          {sortedSessionsForHost.length - activeSessionsForHost.length > 0 && (
+                            <button
+                              className="btn"
+                              style={{ padding: "2px 8px", color: "var(--danger)", whiteSpace: "nowrap" }}
+                              onClick={() => {
+                                const stoppedCount = sortedSessionsForHost.length - activeSessionsForHost.length;
+                                setConfirmDialog({
+                                  title: "确认清理全部已停止会话",
+                                  message: `将移除全部已停止的历史会话记录及其在本机保存的时间分片数据（共 ${stoppedCount} 条会话，活跃会话不受影响）。`,
+                                  confirmLabel: "确认清理",
+                                  onConfirm: async () => {
+                                    await api.cleanupStoppedSessions(selectedHostId);
+                                    setSelectedSessionFilter("");
+                                    await syncTelemetry(selectedHostId);
+                                  },
+                                });
+                              }}
+                            >
+                              <Trash2 size={11} /> 清理已停
+                            </button>
+                          )}
                         </div>
                       </div>
                       {sortedSessionsForHost.length === 0 ? (
@@ -1717,8 +1789,21 @@ export default function App() {
                                       <button
                                         className="btn"
                                         style={{ padding: "3px 7px", whiteSpace: "nowrap", color: "var(--danger)" }}
-                                        title="移除此历史会话记录"
-                                        onClick={() => void api.deleteSession(s.id).then(() => syncTelemetry(selectedHostId))}
+                                        title="删除此历史会话记录与分片"
+                                        onClick={() =>
+                                          setConfirmDialog({
+                                            title: "确认删除注入会话",
+                                            message: `确定删除会话 ${s.id} 吗？将同时清理该会话保存在本机的时间分片与归因结论（不会影响目标服务器）。`,
+                                            confirmLabel: "确认删除",
+                                            onConfirm: async () => {
+                                              await api.deleteSession(s.id, s.hostId);
+                                              if (selectedSessionFilter === s.id) {
+                                                setSelectedSessionFilter("");
+                                              }
+                                              await syncTelemetry(selectedHostId);
+                                            },
+                                          })
+                                        }
                                       >
                                         <Trash2 size={11} />
                                       </button>
@@ -1823,6 +1908,54 @@ export default function App() {
         desktopState={desktopState}
         systemInfo={systemInfo}
       />
+
+      {confirmDialog && (
+        <div className="modal-backdrop" onClick={() => setConfirmDialog(null)}>
+          <section
+            className="modal-dialog"
+            style={{ width: "min(440px, 92vw)", maxHeight: "auto" }}
+            role="dialog"
+            aria-modal="true"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="modal-header">
+              <div style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                <AlertTriangle size={16} color="var(--danger)" />
+                <strong style={{ fontSize: 14.5 }}>{confirmDialog.title}</strong>
+              </div>
+              <button className="btn" onClick={() => setConfirmDialog(null)} style={{ padding: 5 }}>
+                <X size={15} />
+              </button>
+            </header>
+            <div style={{ padding: "16px 18px", fontSize: 13, color: "var(--text-2)", lineHeight: 1.6 }}>
+              {confirmDialog.message}
+            </div>
+            <footer
+              style={{
+                display: "flex",
+                justifyContent: "flex-end",
+                gap: 8,
+                padding: "12px 18px",
+                borderTop: "1px solid var(--border)",
+              }}
+            >
+              <button className="btn" onClick={() => setConfirmDialog(null)}>
+                取消
+              </button>
+              <button
+                className="btn btn-danger"
+                onClick={() => {
+                  const job = confirmDialog.onConfirm;
+                  setConfirmDialog(null);
+                  void runAction("正在清理会话与本机分片...", job);
+                }}
+              >
+                <Trash2 size={13} /> {confirmDialog.confirmLabel}
+              </button>
+            </footer>
+          </section>
+        </div>
+      )}
     </div>
   );
 }

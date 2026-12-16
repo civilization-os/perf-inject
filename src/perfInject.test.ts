@@ -542,8 +542,24 @@ describe("PerfInject Core", () => {
     expect(restarted.reportIntervalSec).toBe(10);
     expect(restarted.sliceDurationSec).toBe(600);
 
+    ctx.bridge.ingest({
+      sessionId: session.id,
+      hostId: "prod-order-01",
+      pid: 10842,
+      processName: "order-engine",
+      cpuPercent: 22,
+      memMb: 900,
+      activeThreads: 4,
+      agentCpuPercent: 0.4,
+      agentMemMb: 20,
+      hostIdlePercent: 75,
+    });
+    expect(ctx.targetMonitor.listTimeSlices({ hostId: "prod-order-01" }).sessions.length).toBe(1);
+
     await ctx.injector.stopInjection(session.id);
     expect(ctx.injector.deleteSession(session.id)).toBe(true);
+    expect(ctx.targetMonitor.deleteSessionData(session.id, "prod-order-01")).toBe(1);
     expect(ctx.injector.getSession(session.id)).toBeUndefined();
+    expect(ctx.targetMonitor.listTimeSlices({ hostId: "prod-order-01" }).sessions.length).toBe(0);
   });
 });

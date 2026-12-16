@@ -350,9 +350,37 @@ async function handleApiRequest(
   const sessionDeleteMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
   if (method === "DELETE" && sessionDeleteMatch) {
     const sessionId = decodeURIComponent(sessionDeleteMatch[1]);
+    const hostId = url.searchParams.get("hostId") ?? undefined;
     const ok = ctx.injector.deleteSession(sessionId);
+    const deletedSlices = ctx.targetMonitor.deleteSessionData(sessionId, hostId);
     ctx.bridge.emit("ingested", { deletedSessionId: sessionId });
-    sendJson(res, 200, { ok, sessionId });
+    sendJson(res, 200, { ok: ok || deletedSlices > 0, sessionId, deletedSlices });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/sessions/cleanup-stopped") {
+    const body = await readJsonBody<{ hostId?: string }>(req);
+    const activeIds = new Set(
+      ctx.injector
+        .listSessions()
+        .filter((s) => (s.status === "running" || s.status === "throttled") && (!body.hostId || s.hostId === body.hostId))
+        .map((s) => s.id)
+    );
+    const stoppedFromInjector = ctx.injector.deleteStoppedSessions(body.hostId);
+    const sliceMeta = ctx.targetMonitor.listTimeSlices({ hostId: body.hostId, page: 1, pageSize: 1 });
+    const toDelete = new Set<string>(stoppedFromInjector);
+    for (const slSess of sliceMeta.sessions) {
+      if (!activeIds.has(slSess.sessionId)) {
+        toDelete.add(slSess.sessionId);
+      }
+    }
+    let deletedSlices = 0;
+    for (const sid of toDelete) {
+      deletedSlices += ctx.targetMonitor.deleteSessionData(sid, body.hostId);
+    }
+    const cleanedSessionIds = Array.from(toDelete);
+    ctx.bridge.emit("ingested", { cleanedSessionIds });
+    sendJson(res, 200, { ok: true, cleanedSessionIds, deletedSlices });
     return;
   }
 
