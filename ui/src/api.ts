@@ -1,0 +1,343 @@
+export type EnvironmentTier = "prod" | "staging" | "test" | "local";
+export type InjectionMode = "ai" | "manual" | "auto_script";
+export type ProxyMode = "system" | "direct" | "fixed";
+
+export interface ProxySettings {
+  mode: ProxyMode;
+  url: string;
+  bypassRules: string;
+  username: string;
+  password: string;
+}
+
+export interface PersistedAppSettings {
+  proxy: ProxySettings;
+  healthPolicy?: Partial<HealthGuardPolicy>;
+}
+
+export interface BundleInfo {
+  name: string;
+  arch: "amd64" | "arm64" | "unknown";
+  sizeBytes: number;
+  sha256: string;
+  source: "builtin" | "user";
+  path: string;
+}
+
+export interface PresetBundleSource {
+  id: string;
+  name: string;
+  arch: "amd64" | "arm64";
+  description: string;
+  url: string;
+}
+
+export interface HostProfile {
+  id: string;
+  name: string;
+  environment: EnvironmentTier;
+  host: string;
+  port: number;
+  username: string;
+  authType: "password" | "privateKey" | "local" | "simulated";
+  tags: string[];
+  connected: boolean;
+}
+
+export interface PreflightReport {
+  hostId: string;
+  ok: boolean;
+  kernelVersion: string;
+  arch: string;
+  btfSupported: boolean;
+  hasPrivilege: boolean;
+  privilegeDetail: string;
+  cpuCores: number;
+  freeMemMb: number;
+  availableRuntimes: string[];
+  issues: string[];
+}
+
+export interface ThreadInfo {
+  tid: number;
+  name: string;
+  state: string;
+  cpuPercent: number;
+  rssMb: number;
+}
+
+export interface ProcessInContainer {
+  pid: number;
+  comm: string;
+  cmdline: string;
+  cpuPercent: number;
+  memPercent: number;
+  rssMb: number;
+  languageProbe: {
+    language: string;
+    readiness: "full" | "partial" | "limited";
+    mechanism: string;
+    warnings: string[];
+    recommendedFlags: string[];
+  };
+  threads: ThreadInfo[];
+}
+
+export interface ContainerNode {
+  id: string;
+  name: string;
+  runtime: string;
+  image: string;
+  status: string;
+  cpuPercent: number;
+  memMb: number;
+  processes: ProcessInContainer[];
+}
+
+export interface InjectionSession {
+  id: string;
+  hostId: string;
+  mode: InjectionMode;
+  containerName?: string;
+  pids: number[];
+  tids: number[];
+  sampleRateHz: number;
+  listenPort: number;
+  tunnelLocalPort?: number;
+  status: "running" | "throttled" | "tripped" | "stopped";
+  startedAt: number;
+  triggeredBy: string;
+}
+
+export interface AutoScriptRule {
+  id: string;
+  name: string;
+  hostId: string;
+  enabled: boolean;
+  cpuThresholdPercent: number;
+  sustainSeconds: number;
+  sampleRateHz: number;
+  durationMinutes: number;
+  targetPattern: string;
+}
+
+export interface HealthGuardPolicy {
+  softAgentCpuPercent: number;
+  hardAgentCpuPercent: number;
+  maxAgentMemMb: number;
+  minHostIdlePercent: number;
+  downgradeSampleRateHz: number;
+  autoTripEnabled: boolean;
+}
+
+export interface AgentHealthSnapshot {
+  sessionId: string;
+  hostId: string;
+  status: "healthy" | "throttled" | "tripped" | "stopped";
+  agentCpuPercent: number;
+  agentMemMb: number;
+  hostIdlePercent: number;
+  droppedSamples: number;
+  currentSampleRateHz: number;
+  reason?: string;
+  timestamp: number;
+}
+
+export interface TargetMetricPoint {
+  timestamp: number;
+  hostId: string;
+  sessionId: string;
+  pid: number;
+  processName: string;
+  cpuPercent: number;
+  memMb: number;
+  activeThreads: number;
+  topFunction: string;
+  isSpike: boolean;
+  spikeWindowId?: string;
+}
+
+export interface SpikeWindow {
+  id: string;
+  hostId: string;
+  pid: number;
+  processName: string;
+  startTime: number;
+  endTime?: number;
+  peakCpuPercent: number;
+  baselineCpuPercent: number;
+  peakMemMb: number;
+  status: "active" | "closed";
+  verdict?: "code_anomaly" | "business_scaling" | "mixed";
+  skewScore?: number;
+  summary?: string;
+}
+
+export interface SpikeAnalysisReport {
+  spikeWindow: SpikeWindow;
+  verdict: "code_anomaly" | "business_scaling" | "mixed";
+  confidence: number;
+  skewScore: number;
+  baselineCpuAvg: number;
+  spikeCpuAvg: number;
+  topRegressions: Array<{
+    functionName: string;
+    baselinePercent: number;
+    spikePercent: number;
+    deltaPercent: number;
+    ratio: number;
+  }>;
+  topHotCallstacks: Array<{ stack: string; value: number }>;
+  diagnosis: string[];
+}
+
+export interface FlameNode {
+  name: string;
+  value: number;
+  selfValue: number;
+  diffPercent?: number;
+  children: FlameNode[];
+}
+
+export interface TopFunctionStat {
+  functionName: string;
+  moduleName: string;
+  selfValue: number;
+  totalValue: number;
+  selfPercent: number;
+  totalPercent: number;
+}
+
+export interface SystemInfo {
+  port: number;
+  bridgeIngestUrl: string;
+  wsUrl: string;
+  bundlesDir: string;
+  userBundlesDir: string;
+  bundles: BundleInfo[];
+  mcpEntry: string;
+}
+
+export interface DesktopBridgeState {
+  desktop: boolean;
+  packaged: boolean;
+  port: number;
+  version: string;
+  bridgePath: string;
+  mcpCommand: string;
+  mcpArgs: string[];
+}
+
+declare global {
+  interface Window {
+    perfInjectDesktop?: {
+      getState: () => Promise<DesktopBridgeState>;
+      applyProxy: (proxy: { mode: ProxyMode; url: string; bypassRules: string }) => Promise<{ ok: boolean }>;
+      pickBundleFile: () => Promise<string | null>;
+      setTitleBarTheme: (overlay: { color: string; symbolColor: string }) => Promise<void>;
+    };
+  }
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(path, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers || {}),
+    },
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    throw new Error(data.error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  getSystemInfo: () => request<SystemInfo>("/api/system/info"),
+  getSettings: () => request<PersistedAppSettings>("/api/settings"),
+  saveProxy: (proxy: ProxySettings) =>
+    request<{ settings: PersistedAppSettings }>("/api/settings/proxy", {
+      method: "POST",
+      body: JSON.stringify(proxy),
+    }),
+  testProxy: (proxy: ProxySettings) =>
+    request<{ ok: boolean; latencyMs?: number; statusCode?: number; error?: string }>("/api/settings/proxy/test", {
+      method: "POST",
+      body: JSON.stringify({ proxy }),
+    }),
+  getBundles: () =>
+    request<{
+      bundles: BundleInfo[];
+      presets: PresetBundleSource[];
+      builtinDir: string;
+      userDir: string;
+    }>("/api/bundles"),
+  downloadBundle: (url: string, filename: string, proxy: ProxySettings) =>
+    request<{ bundle: BundleInfo }>("/api/bundles/download", {
+      method: "POST",
+      body: JSON.stringify({ url, filename, proxy }),
+    }),
+  importBundle: (filePath: string) =>
+    request<{ bundle: BundleInfo }>("/api/bundles/import", {
+      method: "POST",
+      body: JSON.stringify({ filePath }),
+    }),
+  deleteBundle: (name: string) =>
+    request<{ ok: boolean }>(`/api/bundles/${encodeURIComponent(name)}`, { method: "DELETE" }),
+  getHosts: () => request<{ hosts: HostProfile[] }>("/api/hosts"),
+  addHost: (host: Partial<HostProfile> & { password?: string; privateKeyPath?: string }) =>
+    request<{ host: HostProfile }>("/api/hosts", { method: "POST", body: JSON.stringify(host) }),
+  deleteHost: (hostId: string) =>
+    request<{ ok: boolean; hostId: string }>(`/api/hosts/${encodeURIComponent(hostId)}`, { method: "DELETE" }),
+  runPreflight: (hostId: string) =>
+    request<{ report: PreflightReport }>("/api/preflight", {
+      method: "POST",
+      body: JSON.stringify({ hostId }),
+    }),
+  getContainers: (hostId: string) =>
+    request<{ containers: ContainerNode[] }>(`/api/containers?hostId=${encodeURIComponent(hostId)}`),
+  getSessions: () => request<{ sessions: InjectionSession[] }>("/api/sessions"),
+  startInject: (payload: Record<string, unknown>) =>
+    request<{ session: InjectionSession }>("/api/inject", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  stopInject: (sessionId: string) =>
+    request<{ session: InjectionSession }>("/api/inject/stop", {
+      method: "POST",
+      body: JSON.stringify({ sessionId, cleanup: true }),
+    }),
+  getAutoRules: () => request<{ rules: AutoScriptRule[] }>("/api/auto-rules"),
+  getHealthGuard: () =>
+    request<{ policy: HealthGuardPolicy; snapshots: AgentHealthSnapshot[] }>("/api/health-guard"),
+  updateHealthPolicy: (policy: Partial<HealthGuardPolicy>) =>
+    request<{ policy: HealthGuardPolicy }>("/api/health-guard/policy", {
+      method: "POST",
+      body: JSON.stringify(policy),
+    }),
+  getMetrics: (hostId: string) =>
+    request<{ metrics: TargetMetricPoint[] }>(`/api/metrics?hostId=${encodeURIComponent(hostId)}&limit=180`),
+  getSpikes: (hostId: string) =>
+    request<{ spikes: SpikeWindow[] }>(`/api/spikes?hostId=${encodeURIComponent(hostId)}`),
+  analyzeSpike: (spikeId: string) =>
+    request<{ report: SpikeAnalysisReport }>(`/api/spikes/${encodeURIComponent(spikeId)}/analyze`),
+  getFlameGraph: (params: { hostId: string; spikeWindowId?: string; mode: "normal" | "diff" }) => {
+    const q = new URLSearchParams({ hostId: params.hostId, mode: params.mode });
+    if (params.spikeWindowId) q.set("spikeWindowId", params.spikeWindowId);
+    return request<{ tree: FlameNode; topFunctions: TopFunctionStat[]; sampleCount: number }>(
+      `/api/flamegraph?${q.toString()}`
+    );
+  },
+  simulate10h: (hostId: string, scenario: "code_anomaly" | "business_scaling") =>
+    request<{ sessionId: string; totalPoints: number; spikes: SpikeWindow[] }>("/api/demo/simulate-10h", {
+      method: "POST",
+      body: JSON.stringify({ hostId, scenario }),
+    }),
+  clearDemo: (hostId?: string) =>
+    request<{ ok: boolean }>("/api/demo/clear", {
+      method: "POST",
+      body: JSON.stringify(hostId ? { hostId } : {}),
+    }),
+};

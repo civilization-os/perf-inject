@@ -1,0 +1,1009 @@
+import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import {
+  Activity,
+  AlertTriangle,
+  Box,
+  ChevronDown,
+  ChevronRight,
+  Cpu,
+  Layers,
+  Play,
+  Plus,
+  RefreshCw,
+  Server,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  Square,
+  Terminal,
+  Trash2,
+} from "lucide-react";
+import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ReferenceArea,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import {
+  api,
+  type AgentHealthSnapshot,
+  type AutoScriptRule,
+  type ContainerNode,
+  type DesktopBridgeState,
+  type EnvironmentTier,
+  type FlameNode,
+  type HealthGuardPolicy,
+  type HostProfile,
+  type InjectionSession,
+  type PreflightReport,
+  type SpikeAnalysisReport,
+  type SpikeWindow,
+  type SystemInfo,
+  type TargetMetricPoint,
+  type TopFunctionStat,
+} from "./api";
+import { FlameGraph } from "./components/FlameGraph";
+import { SettingsModal } from "./components/SettingsModal";
+import { McpModal } from "./components/McpModal";
+import { applyTheme, getSavedTheme, THEMES, type ThemeId } from "./themes";
+
+type WorkspaceView = "monitor" | "containers";
+
+const ENV_META: Record<EnvironmentTier, { label: string; color: string }> = {
+  prod: { label: "PROD · 生产环境", color: "#f97316" },
+  staging: { label: "STAGING · 预发环境", color: "#a855f7" },
+  test: { label: "TEST · 测试环境", color: "#38bdf8" },
+  local: { label: "LOCAL · 本机", color: "#10b981" },
+};
+
+function formatTime(ts: number) {
+  const d = new Date(ts);
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
+export default function App() {
+  const [themeId, setThemeId] = useState<ThemeId>(getSavedTheme);
+  const [view, setView] = useState<WorkspaceView>("monitor");
+  const [hosts, setHosts] = useState<HostProfile[]>([]);
+  const [selectedHostId, setSelectedHostId] = useState<string>("");
+  const [containers, setContainers] = useState<ContainerNode[]>([]);
+  const [expandedContainers, setExpandedContainers] = useState<Record<string, boolean>>({});
+  const [sessions, setSessions] = useState<InjectionSession[]>([]);
+  const [autoRules, setAutoRules] = useState<AutoScriptRule[]>([]);
+  const [policy, setPolicy] = useState<HealthGuardPolicy | null>(null);
+  const [healthSnapshots, setHealthSnapshots] = useState<AgentHealthSnapshot[]>([]);
+  const [metrics, setMetrics] = useState<TargetMetricPoint[]>([]);
+  const [spikes, setSpikes] = useState<SpikeWindow[]>([]);
+  const [selectedSpikeId, setSelectedSpikeId] = useState<string | undefined>(undefined);
+  const [spikeReport, setSpikeReport] = useState<SpikeAnalysisReport | null>(null);
+  const [flameTree, setFlameTree] = useState<FlameNode | null>(null);
+  const [topFunctions, setTopFunctions] = useState<TopFunctionStat[]>([]);
+  const [flameMode, setFlameMode] = useState<"normal" | "diff">("diff");
+  const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
+  const [desktopState, setDesktopState] = useState<DesktopBridgeState | null>(null);
+
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [mcpOpen, setMcpOpen] = useState(false);
+  const [busyMsg, setBusyMsg] = useState("");
+  const [errorMsg, setErrorMsg] = useState("");
+  const [showAddHost, setShowAddHost] = useState(false);
+  const [newHost, setNewHost] = useState({
+    name: "",
+    environment: "prod" as EnvironmentTier,
+    host: "",
+    port: 22,
+    username: "root",
+    authType: "password" as "password" | "privateKey",
+    password: "",
+    privateKeyPath: "",
+  });
+
+  useEffect(() => {
+    applyTheme(themeId);
+  }, [themeId]);
+
+  const refreshHostData = useCallback(async (hostId: string) => {
+    const hRes = await api.getHosts();
+    const validHostId =
+      hostId && hRes.hosts.some((h) => h.id === hostId)
+        ? hostId
+        : hRes.hosts[0]?.id ?? "";
+
+    if (validHostId !== hostId) {
+      setSelectedHostId(validHostId);
+    }
+
+    const [cRes, sRes, rRes, hgRes, mRes, spRes, sysRes] = await Promise.all([
+      validHostId ? api.getContainers(validHostId) : Promise.resolve({ containers: [] }),
+      api.getSessions(),
+      api.getAutoRules(),
+      api.getHealthGuard(),
+      validHostId ? api.getMetrics(validHostId) : Promise.resolve({ metrics: [] }),
+      validHostId ? api.getSpikes(validHostId) : Promise.resolve({ spikes: [] }),
+      api.getSystemInfo(),
+    ]);
+
+    setHosts(hRes.hosts);
+    setContainers(cRes.containers);
+    if (cRes.containers.length > 0) {
+      setExpandedContainers((prev) => ({ [cRes.containers[0].id]: true, ...prev }));
+    }
+    setSessions(sRes.sessions);
+    setAutoRules(rRes.rules);
+    setPolicy(hgRes.policy);
+    setHealthSnapshots(hgRes.snapshots);
+    setMetrics(mRes.metrics);
+    setSpikes(spRes.spikes);
+    setSystemInfo(sysRes);
+    setSelectedSpikeId((prev) => {
+      if (prev && spRes.spikes.some((s) => s.id === prev)) return prev;
+      return spRes.spikes[0]?.id;
+    });
+  }, []);
+
+  useEffect(() => {
+    void window.perfInjectDesktop?.getState().then(setDesktopState).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    void refreshHostData(selectedHostId);
+  }, [selectedHostId, refreshHostData]);
+
+  useEffect(() => {
+    const loadSpikeDetails = async () => {
+      if (!selectedHostId || metrics.length === 0) {
+        setFlameTree(null);
+        setTopFunctions([]);
+        setSpikeReport(null);
+        return;
+      }
+      try {
+        const fg = await api.getFlameGraph({
+          hostId: selectedHostId,
+          spikeWindowId: selectedSpikeId,
+          mode: selectedSpikeId ? flameMode : "normal",
+        });
+        setFlameTree(fg.tree);
+        setTopFunctions(fg.topFunctions);
+        if (selectedSpikeId) {
+          const rep = await api.analyzeSpike(selectedSpikeId);
+          setSpikeReport(rep.report);
+        } else {
+          setSpikeReport(null);
+        }
+      } catch {
+        setSpikeReport(null);
+      }
+    };
+    void loadSpikeDetails();
+  }, [selectedHostId, selectedSpikeId, flameMode, metrics.length]);
+
+  useEffect(() => {
+    const proto = window.location.protocol === "https:" ? "wss" : "ws";
+    const ws = new WebSocket(`${proto}://${window.location.host}/ws`);
+    ws.onmessage = (ev) => {
+      try {
+        const msg = JSON.parse(ev.data);
+        if (msg.event === "bridge:ingested" || msg.event === "bridge:cleared") {
+          void refreshHostData(selectedHostId);
+        }
+      } catch {
+        // ignore
+      }
+    };
+    return () => ws.close();
+  }, [selectedHostId, refreshHostData]);
+
+  const groupedHosts = useMemo(() => {
+    const groups: Record<EnvironmentTier, HostProfile[]> = {
+      prod: [],
+      staging: [],
+      test: [],
+      local: [],
+    };
+    for (const h of hosts) {
+      groups[h.environment]?.push(h);
+    }
+    return groups;
+  }, [hosts]);
+
+  const activeHost = hosts.find((h) => h.id === selectedHostId) ?? null;
+  // 严格只匹配当前选中主机，绝不回退显示别的主机或虚假占位数字
+  const latestHealth = activeHost
+    ? healthSnapshots.find((h) => h.hostId === activeHost.id) ?? null
+    : null;
+  const activeSessionsForHost = activeHost
+    ? sessions.filter((s) => s.hostId === activeHost.id && s.status !== "stopped")
+    : [];
+
+  const chartData = useMemo(
+    () =>
+      metrics.map((m) => ({
+        timeLabel: formatTime(m.timestamp),
+        cpu: m.cpuPercent,
+        mem: m.memMb,
+      })),
+    [metrics]
+  );
+
+  const spikeChartRange = useMemo(() => {
+    if (!selectedSpikeId || metrics.length === 0) return null;
+    const pts = metrics.filter((m) => m.spikeWindowId === selectedSpikeId);
+    if (pts.length < 2) return null;
+    return {
+      x1: formatTime(pts[0].timestamp),
+      x2: formatTime(pts[pts.length - 1].timestamp),
+    };
+  }, [selectedSpikeId, metrics]);
+
+  const runAction = async (msg: string, fn: () => Promise<void>) => {
+    setBusyMsg(msg);
+    setErrorMsg("");
+    try {
+      await fn();
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusyMsg("");
+    }
+  };
+
+  const handleSimulate = async (scenario: "code_anomaly" | "business_scaling") => {
+    const targetHostId = selectedHostId || "prod-order-01";
+    await runAction("正在生成 10h 离线演练样本...", async () => {
+      await api.simulate10h(targetHostId, scenario);
+      setSelectedHostId(targetHostId);
+      await refreshHostData(targetHostId);
+    });
+  };
+
+  const handleClearDemo = async () => {
+    await runAction("正在清空全部演练与缓存数据...", async () => {
+      await api.clearDemo();
+      setSelectedSpikeId(undefined);
+      setSpikeReport(null);
+      setFlameTree(null);
+      setTopFunctions([]);
+      setPreflight(null);
+      await refreshHostData("");
+    });
+  };
+
+  const handleDeleteHost = async (hostId: string) => {
+    await runAction("正在移除主机...", async () => {
+      await api.deleteHost(hostId);
+      await refreshHostData(selectedHostId === hostId ? "" : selectedHostId);
+    });
+  };
+
+  const handleClearEnvHosts = async (envHosts: HostProfile[]) => {
+    await runAction("正在清空环境主机...", async () => {
+      await Promise.all(envHosts.map((h) => api.deleteHost(h.id)));
+      await refreshHostData("");
+    });
+  };
+
+  const handleManualInject = async (container: ContainerNode, pid?: number, tids?: number[]) => {
+    if (!activeHost) return;
+    await runAction(`正在向 ${container.name} 上传并注入 Agent...`, async () => {
+      await api.startInject({
+        hostId: activeHost.id,
+        mode: "manual",
+        containerId: container.id,
+        containerName: container.name,
+        pids: pid ? [pid] : container.processes.map((p) => p.pid),
+        tids: tids ?? [],
+        sampleRateHz: 19,
+        useSshTunnel: true,
+        triggeredBy: "桌面端手动注入",
+      });
+      await refreshHostData(activeHost.id);
+    });
+  };
+
+  const handlePreflight = async () => {
+    if (!activeHost) {
+      setErrorMsg("请先在左侧添加或选择一个目标主机");
+      return;
+    }
+    await runAction("正在执行内核 / BTF / 权限预检...", async () => {
+      const res = await api.runPreflight(activeHost.id);
+      setPreflight(res.report);
+      setView("containers");
+    });
+  };
+
+  const handleCreateHost = async () => {
+    if (!newHost.name.trim() || !newHost.host.trim()) {
+      setErrorMsg("请填写主机别名与 IP / Hostname");
+      return;
+    }
+    const id = `${newHost.environment}-${Date.now().toString(36)}`;
+    await runAction("正在保存并接入主机...", async () => {
+      await api.addHost({
+        id,
+        name: newHost.name.trim(),
+        environment: newHost.environment,
+        host: newHost.host.trim(),
+        port: Number(newHost.port) || 22,
+        username: newHost.username.trim() || "root",
+        authType: newHost.authType,
+        password: newHost.authType === "password" ? newHost.password : undefined,
+        privateKeyPath: newHost.authType === "privateKey" ? newHost.privateKeyPath.trim() : undefined,
+        tags: ["ssh"],
+      });
+      setShowAddHost(false);
+      setNewHost({
+        name: "",
+        environment: "prod",
+        host: "",
+        port: 22,
+        username: "root",
+        authType: "password",
+        password: "",
+        privateKeyPath: "",
+      });
+      setSelectedHostId(id);
+      await refreshHostData(id);
+    });
+  };
+
+  const guardStatusLabel = !latestHealth
+    ? "待命未注入"
+    : latestHealth.status === "healthy"
+      ? "运行健康"
+      : latestHealth.status === "throttled"
+        ? "已自动降频"
+        : latestHealth.status === "tripped"
+          ? "已触发熔断"
+          : "已停止";
+
+  return (
+    <div className="app-shell">
+      {/* 顶部统一 42px 无边框应用栏 */}
+      <header className="desktop-titlebar">
+        <div className="titlebar-left">
+          <div className="titlebar-wordmark">
+            <img src="/icon.svg" alt="" width={18} height={18} style={{ borderRadius: 4 }} />
+            <span>PERF<i>/</i>INJECT</span>
+            <em>{desktopState?.version ? `v${desktopState.version}` : "DEV"}</em>
+          </div>
+          <span className="titlebar-divider" />
+          <div className="titlebar-context">
+            <span className={`dot ${activeHost ? "green" : "muted"}`} />
+            <span>
+              {activeHost
+                ? `${activeHost.name} · ${activeHost.username}@${activeHost.host}:${activeHost.port}`
+                : "未选择主机 · 等待连接目标节点"}
+            </span>
+          </div>
+        </div>
+
+        <div className="titlebar-right">
+          {busyMsg && (
+            <span className="pill blue">
+              <Sparkles size={11} /> {busyMsg}
+            </span>
+          )}
+          <span className="pill green mono">
+            Agent 包 {systemInfo?.bundles.length ?? 0}
+          </span>
+          <div className="theme-dots" title="切换界面主题">
+            {THEMES.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                className={`theme-dot-btn ${themeId === t.id ? "active" : ""}`}
+                style={{ background: t.swatch }}
+                title={t.name}
+                onClick={() => setThemeId(t.id)}
+              />
+            ))}
+          </div>
+        </div>
+      </header>
+
+      <div className="app-body">
+        {/* 左侧 Command Rail */}
+        <aside className="command-rail">
+          <button
+            className="btn btn-primary"
+            onClick={() => setShowAddHost((v) => !v)}
+            style={{ justifyContent: "center" }}
+          >
+            <Plus size={14} /> 新增主机连接
+          </button>
+
+          {showAddHost && (
+            <div className="card" style={{ padding: 10, display: "flex", flexDirection: "column", gap: 7 }}>
+              <input
+                className="input"
+                placeholder="主机别名（如 生产订单节点）"
+                value={newHost.name}
+                onChange={(e) => setNewHost({ ...newHost, name: e.target.value })}
+              />
+              <select
+                className="input"
+                value={newHost.environment}
+                onChange={(e) => setNewHost({ ...newHost, environment: e.target.value as EnvironmentTier })}
+              >
+                <option value="prod">prod · 生产环境</option>
+                <option value="staging">staging · 预发环境</option>
+                <option value="test">test · 测试环境</option>
+                <option value="local">local · 本机</option>
+              </select>
+              <input
+                className="input mono"
+                placeholder="IP / Hostname"
+                value={newHost.host}
+                onChange={(e) => setNewHost({ ...newHost, host: e.target.value })}
+              />
+              <div style={{ display: "flex", gap: 6 }}>
+                <input
+                  className="input mono"
+                  placeholder="用户"
+                  value={newHost.username}
+                  onChange={(e) => setNewHost({ ...newHost, username: e.target.value })}
+                  style={{ width: "56%" }}
+                />
+                <input
+                  className="input mono"
+                  type="number"
+                  value={newHost.port}
+                  onChange={(e) => setNewHost({ ...newHost, port: Number(e.target.value) })}
+                  style={{ width: "44%" }}
+                />
+              </div>
+              <select
+                className="input"
+                value={newHost.authType}
+                onChange={(e) => setNewHost({ ...newHost, authType: e.target.value as "password" | "privateKey" })}
+              >
+                <option value="password">密码认证</option>
+                <option value="privateKey">SSH 私钥文件</option>
+              </select>
+              {newHost.authType === "password" ? (
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="SSH 密码"
+                  value={newHost.password}
+                  onChange={(e) => setNewHost({ ...newHost, password: e.target.value })}
+                />
+              ) : (
+                <input
+                  className="input mono"
+                  placeholder="私钥路径（如 C:\Users\...\.ssh\id_ed25519）"
+                  value={newHost.privateKeyPath}
+                  onChange={(e) => setNewHost({ ...newHost, privateKeyPath: e.target.value })}
+                />
+              )}
+              <button className="btn btn-primary" onClick={() => void handleCreateHost()} style={{ justifyContent: "center" }}>
+                保存并连接
+              </button>
+            </div>
+          )}
+
+          <div className="rail-list">
+            {hosts.length === 0 ? (
+              <div
+                style={{
+                  marginTop: 8,
+                  padding: "16px 12px",
+                  borderRadius: 8,
+                  border: "1px dashed var(--border)",
+                  color: "var(--muted)",
+                  fontSize: 12,
+                  textAlign: "center",
+                }}
+              >
+                暂无目标主机
+                <div style={{ fontSize: 11, marginTop: 4 }}>添加真实 Linux 主机即可开始探测与注入</div>
+              </div>
+            ) : (
+              (["prod", "staging", "test", "local"] as EnvironmentTier[]).map((env) => {
+                const list = groupedHosts[env];
+                if (list.length === 0) return null;
+                return (
+                  <div key={env}>
+                    <div className="env-group-title">
+                      <span>{ENV_META[env].label}</span>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                        <span className="mono">{list.length}</span>
+                        <button
+                          className="host-delete-btn"
+                          title={`清空 ${ENV_META[env].label}`}
+                          onClick={() => void handleClearEnvHosts(list)}
+                        >
+                          <Trash2 size={11.5} />
+                        </button>
+                      </span>
+                    </div>
+                    {list.map((h) => (
+                      <div
+                        key={h.id}
+                        className={`host-card ${h.id === selectedHostId ? "active" : ""}`}
+                        style={{ "--env-color": ENV_META[env].color } as CSSProperties}
+                        onClick={() => setSelectedHostId(h.id)}
+                      >
+                        <div style={{ fontWeight: 600, fontSize: 12.5, display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                            <Server size={12.5} color={ENV_META[env].color} /> {h.name}
+                          </span>
+                          <button
+                            className="host-delete-btn"
+                            title={`删除 ${h.name}`}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              void handleDeleteHost(h.id);
+                            }}
+                          >
+                            <Trash2 size={12} />
+                          </button>
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: "var(--muted)", marginTop: 3 }}>
+                          {h.username}@{h.host}:{h.port} · {h.authType}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })
+            )}
+          </div>
+
+          {/* 左侧底部工具入口：对齐专业桌面工具 */}
+          <div className="rail-footer-actions">
+            <button className="rail-utility-btn" onClick={() => setMcpOpen(true)}>
+              <Terminal size={16} color="var(--primary)" />
+              <span>
+                <strong style={{ fontSize: 12.5 }}>AI MCP 接入</strong>
+                <small>桥接配置与可用工具列表</small>
+              </span>
+            </button>
+            <button className="rail-utility-btn" onClick={() => setSettingsOpen(true)}>
+              <Settings size={16} color="var(--accent-blue)" />
+              <span>
+                <strong style={{ fontSize: 12.5 }}>应用设置与 Agent 包</strong>
+                <small>代理配置 · 离线包下载 · 看护阈值</small>
+              </span>
+            </button>
+          </div>
+        </aside>
+
+        {/* 右侧主工作区 */}
+        <main className="workspace-panel">
+          <div className="workspace-toolbar">
+            <div className="segmented">
+              <button className={`seg-btn ${view === "monitor" ? "active" : ""}`} onClick={() => setView("monitor")}>
+                <Activity size={13.5} /> 性能监控与火焰图
+              </button>
+              <button className={`seg-btn ${view === "containers" ? "active" : ""}`} onClick={() => setView("containers")}>
+                <Box size={13.5} /> 容器两级探测与注入
+              </button>
+            </div>
+
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              {errorMsg && <span className="pill red">{errorMsg}</span>}
+              <button className="btn" onClick={() => void handlePreflight()}>
+                <ShieldCheck size={13.5} color="var(--primary)" /> 内核预检
+              </button>
+              {(metrics.length > 0 || hosts.some((h) => h.authType === "simulated")) && (
+                <button className="btn btn-danger" onClick={() => void handleClearDemo()}>
+                  <Trash2 size={13} /> 清空数据
+                </button>
+              )}
+              <button className="btn" onClick={() => void refreshHostData(selectedHostId)} title="刷新">
+                <RefreshCw size={13} />
+              </button>
+            </div>
+          </div>
+
+          <div className="workspace-scroll">
+            {/* Hero 概览头 */}
+            <section className="monitor-hero">
+              <div>
+                <div className="monitor-kicker">eBPF CONTINUOUS PROFILER · LONG-HORIZON ANOMALY ENGINE</div>
+                <h2>{activeHost ? activeHost.name : "等待接入目标 Linux 主机"}</h2>
+                <p>
+                  {activeHost
+                    ? `${activeHost.username}@${activeHost.host}:${activeHost.port} · 活跃注入会话 ${activeSessionsForHost.length} 个 · 已收录切片 ${metrics.length} 条`
+                    : `已内置 ${systemInfo?.bundles.length ?? 0} 个 Linux Agent 离线包，添加主机后即可热部署采集`}
+                </p>
+              </div>
+
+              <div className="monitor-stat-strip">
+                <div className="monitor-stat-card">
+                  <span>看护守卫状态</span>
+                  <strong style={{ fontSize: 14 }}>{guardStatusLabel}</strong>
+                </div>
+                <div className="monitor-stat-card">
+                  <span>Agent 资源开销</span>
+                  <strong className="mono">
+                    {latestHealth ? `${latestHealth.agentCpuPercent.toFixed(1)}% · ${latestHealth.agentMemMb.toFixed(0)}MB` : "—"}
+                  </strong>
+                </div>
+                <div className="monitor-stat-card">
+                  <span>捕获飙升窗口</span>
+                  <strong className="mono">
+                    {spikes.length > 0 ? `${spikes.length} 个` : activeHost ? "0" : "—"}
+                  </strong>
+                </div>
+              </div>
+            </section>
+
+            {/* 空状态引导或监控/容器视图 */}
+            {view === "monitor" && (!activeHost || metrics.length === 0) && (
+              <section className="card" style={{ padding: 24 }}>
+                <div style={{ maxWidth: 680 }}>
+                  <div className="monitor-kicker">快速开始实机验证</div>
+                  <h3 style={{ margin: "6px 0 8px", fontSize: 16 }}>
+                    {activeHost ? "主机已连接，尚未开始 eBPF 采集" : "三步完成远程 eBPF 热注入与火焰图分析"}
+                  </h3>
+                  <p style={{ color: "var(--muted)", margin: "0 0 16px" }}>
+                    软件已随包内置静态编译的 Linux 采集包（<span className="mono">perf-inject-agent_linux_amd64.tar.gz</span> / <span className="mono">arm64</span>），无需提前在服务器安装任何监控组件，通过 SSH 反向隧道即可安全回传数据。
+                  </p>
+                  <div style={{ display: "flex", gap: 10, flexWrap: "wrap" }}>
+                    {!activeHost ? (
+                      <button className="btn btn-primary" onClick={() => setShowAddHost(true)}>
+                        <Plus size={14} /> 1. 添加真实 Linux 主机
+                      </button>
+                    ) : (
+                      <button className="btn btn-primary" onClick={() => setView("containers")}>
+                        <Box size={14} /> 探测容器/线程并注入 Agent
+                      </button>
+                    )}
+                    <button className="btn" onClick={() => setSettingsOpen(true)}>
+                      <Settings size={14} /> 配置网络代理 / 管理 Agent 包
+                    </button>
+                    <button className="btn" onClick={() => void handleSimulate("code_anomaly")}>
+                      <Play size={14} /> 离线演练 10h 故障归因
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
+            {view === "monitor" && activeHost && metrics.length > 0 && (
+              <>
+                <div className="grid-2">
+                  <section className="card">
+                    <div className="card-title">
+                      <span>任务资源趋势（自动切片异常飙升窗口）</span>
+                      <span className="pill blue mono">{metrics[0]?.processName ?? "agent"}</span>
+                    </div>
+                    <div style={{ width: "100%", height: 220 }}>
+                      <ResponsiveContainer>
+                        <AreaChart data={chartData}>
+                          <defs>
+                            <linearGradient id="cpuAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#38bdf8" stopOpacity={0.35} />
+                              <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.02} />
+                            </linearGradient>
+                          </defs>
+                          <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
+                          <XAxis dataKey="timeLabel" stroke="var(--muted)" fontSize={11} tickLine={false} axisLine={false} />
+                          <YAxis stroke="var(--muted)" fontSize={11} domain={[0, 100]} unit="%" tickLine={false} axisLine={false} width={38} />
+                          <Tooltip
+                            contentStyle={{
+                              background: "var(--card)",
+                              border: "1px solid var(--border-strong)",
+                              borderRadius: 8,
+                              fontSize: 12,
+                            }}
+                          />
+                          {spikeChartRange && (
+                            <ReferenceArea x1={spikeChartRange.x1} x2={spikeChartRange.x2} fill="#f43f5e" fillOpacity={0.14} />
+                          )}
+                          <Area type="monotone" dataKey="cpu" name="CPU%" stroke="#38bdf8" strokeWidth={2} fill="url(#cpuAreaGrad)" />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+
+                    <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+                      {spikes.map((sp) => (
+                        <button
+                          key={sp.id}
+                          className={`spike-chip ${selectedSpikeId === sp.id ? "active" : ""}`}
+                          onClick={() => setSelectedSpikeId(sp.id)}
+                        >
+                          <AlertTriangle size={13} color={sp.verdict === "business_scaling" ? "var(--green)" : "var(--danger)"} />
+                          <span className="mono">{formatTime(sp.startTime)}~{sp.endTime ? formatTime(sp.endTime) : "进行中"}</span>
+                          <strong className="mono">Peak {sp.peakCpuPercent.toFixed(1)}%</strong>
+                        </button>
+                      ))}
+                    </div>
+                  </section>
+
+                  <section className="card">
+                    <div className="card-title">
+                      <span>AI 飙升归因结论</span>
+                      {spikeReport && (
+                        <span className={`pill ${spikeReport.verdict === "code_anomaly" ? "red" : spikeReport.verdict === "business_scaling" ? "green" : "amber"}`}>
+                          {spikeReport.verdict === "code_anomaly" ? "代码异常热点" : spikeReport.verdict === "business_scaling" ? "业务正常等比放大" : "混合因素"}
+                        </span>
+                      )}
+                    </div>
+                    {spikeReport ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        <div className="grid-3">
+                          <div className="monitor-stat-card">
+                            <span>基线 → 飙升</span>
+                            <strong className="mono" style={{ fontSize: 14 }}>
+                              {spikeReport.baselineCpuAvg.toFixed(1)}% → {spikeReport.spikeCpuAvg.toFixed(1)}%
+                            </strong>
+                          </div>
+                          <div className="monitor-stat-card">
+                            <span>结构畸变度</span>
+                            <strong className="mono" style={{ fontSize: 14 }}>{spikeReport.skewScore}</strong>
+                          </div>
+                          <div className="monitor-stat-card">
+                            <span>置信度</span>
+                            <strong className="mono" style={{ fontSize: 14 }}>{(spikeReport.confidence * 100).toFixed(0)}%</strong>
+                          </div>
+                        </div>
+                        <div style={{ background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, padding: 10, fontSize: 12 }}>
+                          {spikeReport.diagnosis.map((line, i) => <div key={i}>{line}</div>)}
+                        </div>
+                        <table className="data-table">
+                          <thead>
+                            <tr><th>热点函数</th><th>基线 → 飙升</th><th>变化 Δ</th></tr>
+                          </thead>
+                          <tbody>
+                            {spikeReport.topRegressions.slice(0, 5).map((r) => (
+                              <tr key={r.functionName}>
+                                <td className="mono">{r.functionName}</td>
+                                <td className="mono">{r.baselinePercent}% → <strong>{r.spikePercent}%</strong></td>
+                                <td className="mono" style={{ color: r.deltaPercent > 5 ? "var(--danger)" : "var(--green)" }}>
+                                  {r.deltaPercent >= 0 ? "+" : ""}{r.deltaPercent}%
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    ) : (
+                      <div style={{ color: "var(--muted)", padding: 24, textAlign: "center" }}>
+                        当前采样稳定，未检测到异常飙升窗口
+                      </div>
+                    )}
+                  </section>
+                </div>
+
+                <section className="card">
+                  <div className="card-title">
+                    <span>调用栈火焰图</span>
+                    <div className="segmented">
+                      <button className={`seg-btn ${flameMode === "diff" ? "active" : ""}`} onClick={() => setFlameMode("diff")}>
+                        Diff 对比视图
+                      </button>
+                      <button className={`seg-btn ${flameMode === "normal" ? "active" : ""}`} onClick={() => setFlameMode("normal")}>
+                        标准火焰图
+                      </button>
+                    </div>
+                  </div>
+                  <FlameGraph tree={flameTree} mode={flameMode} />
+                  {topFunctions.length > 0 && (
+                    <table className="data-table" style={{ marginTop: 12 }}>
+                      <thead>
+                        <tr><th>Top 热点函数</th><th>模块</th><th style={{ width: 170 }}>Self CPU%</th><th>Total%</th></tr>
+                      </thead>
+                      <tbody>
+                        {topFunctions.slice(0, 6).map((fn) => (
+                          <tr key={fn.functionName}>
+                            <td className="mono">{fn.functionName}</td>
+                            <td className="mono" style={{ color: "var(--muted)" }}>{fn.moduleName}</td>
+                            <td>
+                              <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                                <span className="mono" style={{ width: 44 }}>{fn.selfPercent}%</span>
+                                <div className="bar-track"><div className="bar-fill" style={{ width: `${Math.min(100, fn.selfPercent)}%`, background: "var(--primary)" }} /></div>
+                              </div>
+                            </td>
+                            <td className="mono">{fn.totalPercent}%</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  )}
+                </section>
+              </>
+            )}
+
+            {view === "containers" && (
+              <>
+                {preflight && (
+                  <section className="card">
+                    <div className="card-title">
+                      <span>宿主机 Preflight 内核预检报告</span>
+                      <span className={`pill ${preflight.ok ? "green" : "red"}`}>{preflight.ok ? "满足注入条件" : "存在风险项"}</span>
+                    </div>
+                    <div className="grid-3">
+                      <div className="monitor-stat-card"><span>内核与架构</span><strong className="mono" style={{ fontSize: 13.5 }}>{preflight.kernelVersion} · {preflight.arch}</strong></div>
+                      <div className="monitor-stat-card"><span>BTF 与权限</span><strong className="mono" style={{ fontSize: 13.5 }}>{preflight.btfSupported ? "BTF 就绪" : "无 BTF"} · {preflight.privilegeDetail}</strong></div>
+                      <div className="monitor-stat-card"><span>宿主机规格</span><strong className="mono" style={{ fontSize: 13.5 }}>{preflight.cpuCores} 核 · 空闲 {preflight.freeMemMb}MB</strong></div>
+                    </div>
+                    {preflight.issues.length > 0 && (
+                      <div style={{ marginTop: 10, color: "var(--amber)", fontSize: 12 }}>
+                        提示：{preflight.issues.join("；")}
+                      </div>
+                    )}
+                  </section>
+                )}
+
+                <div className="grid-2">
+                  <section className="card">
+                    <div className="card-title">
+                      <span>容器两级探测（1级容器 → 2级进程与线程）</span>
+                      <button className="btn" onClick={() => void refreshHostData(selectedHostId)} disabled={!activeHost}>
+                        <RefreshCw size={12} /> 扫描目标主机
+                      </button>
+                    </div>
+
+                    {!activeHost ? (
+                      <div style={{ color: "var(--muted)", padding: 24, textAlign: "center" }}>
+                        请先在左侧添加并选择一台目标主机
+                      </div>
+                    ) : containers.length === 0 ? (
+                      <div style={{ color: "var(--muted)", padding: 24, textAlign: "center" }}>
+                        未扫描到运行中的容器或进程，请检查 SSH 连通性后点击「扫描目标主机」
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        {containers.map((c) => {
+                          const open = Boolean(expandedContainers[c.id]);
+                          return (
+                            <div key={c.id} style={{ border: "1px solid var(--border)", borderRadius: 9, padding: 12, background: "var(--card-2)" }}>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+                                <div
+                                  style={{ cursor: "pointer", display: "flex", alignItems: "center", gap: 8 }}
+                                  onClick={() => setExpandedContainers((prev) => ({ ...prev, [c.id]: !open }))}
+                                >
+                                  {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
+                                  <Layers size={15} color="var(--primary)" />
+                                  <div>
+                                    <div style={{ fontWeight: 600 }}>
+                                      {c.name} <span className="pill blue">{c.runtime}</span>
+                                    </div>
+                                    <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
+                                      {c.image} · {c.processes.length} 进程
+                                    </div>
+                                  </div>
+                                </div>
+                                <button className="btn btn-primary" onClick={() => void handleManualInject(c)}>
+                                  <Play size={12} /> 注入容器
+                                </button>
+                              </div>
+
+                              {open && (
+                                <div style={{ marginTop: 10, paddingLeft: 12, borderLeft: "2px solid var(--border-strong)", display: "flex", flexDirection: "column", gap: 8 }}>
+                                  {c.processes.map((p) => (
+                                    <div key={p.pid} style={{ background: "var(--card)", borderRadius: 8, padding: 10, border: "1px solid var(--border)" }}>
+                                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                        <div>
+                                          <span className="mono" style={{ fontWeight: 600 }}>PID {p.pid} · {p.comm}</span>{" "}
+                                          <span className={`pill ${p.languageProbe.readiness === "full" ? "green" : p.languageProbe.readiness === "partial" ? "amber" : "red"}`}>
+                                            {p.languageProbe.language.toUpperCase()} · {p.languageProbe.readiness}
+                                          </span>
+                                        </div>
+                                        <button className="btn" onClick={() => void handleManualInject(c, p.pid)}>
+                                          仅注入此 PID
+                                        </button>
+                                      </div>
+                                      <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
+                                        {p.languageProbe.mechanism}
+                                        {p.languageProbe.warnings.length > 0 && (
+                                          <span style={{ color: "var(--amber)" }}> · {p.languageProbe.warnings.join("；")}</span>
+                                        )}
+                                      </div>
+
+                                      <table className="data-table" style={{ marginTop: 8 }}>
+                                        <thead>
+                                          <tr><th>TID</th><th>线程名</th><th>CPU%</th><th>操作</th></tr>
+                                        </thead>
+                                        <tbody>
+                                          {p.threads.slice(0, 12).map((t) => (
+                                            <tr key={t.tid}>
+                                              <td className="mono">{t.tid}</td>
+                                              <td className="mono">{t.name}</td>
+                                              <td className="mono">{t.cpuPercent}%</td>
+                                              <td>
+                                                <button className="btn" style={{ padding: "2px 7px" }} onClick={() => void handleManualInject(c, p.pid, [t.tid])}>
+                                                  <Cpu size={11.5} /> 盯防
+                                                </button>
+                                              </td>
+                                            </tr>
+                                          ))}
+                                        </tbody>
+                                      </table>
+                                    </div>
+                                  ))}
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </section>
+
+                  <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
+                    <section className="card">
+                      <div className="card-title"><span>活跃注入会话</span></div>
+                      {sessions.length === 0 ? (
+                        <div style={{ color: "var(--muted)", padding: 18, textAlign: "center" }}>暂无运行中的采集会话</div>
+                      ) : (
+                        <table className="data-table">
+                          <thead>
+                            <tr><th>会话</th><th>模式</th><th>状态</th><th>操作</th></tr>
+                          </thead>
+                          <tbody>
+                            {sessions.map((s) => (
+                              <tr key={s.id}>
+                                <td className="mono">{s.id}</td>
+                                <td><span className="pill blue">{s.mode}</span></td>
+                                <td><span className={`pill ${s.status === "running" ? "green" : s.status === "stopped" ? "blue" : "amber"}`}>{s.status}</span></td>
+                                <td>
+                                  {s.status !== "stopped" && (
+                                    <button className="btn btn-danger" onClick={() => void api.stopInject(s.id).then(() => refreshHostData(selectedHostId))}>
+                                      <Square size={11} /> 停止清理
+                                    </button>
+                                  )}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </section>
+
+                    <section className="card">
+                      <div className="card-title"><span>自动触发规则</span></div>
+                      {autoRules.length === 0 ? (
+                        <div style={{ color: "var(--muted)", padding: 16, textAlign: "center" }}>暂无自动脚本规则</div>
+                      ) : (
+                        autoRules.map((r) => (
+                          <div key={r.id} className="monitor-stat-card" style={{ marginBottom: 8 }}>
+                            <strong>{r.name}</strong>
+                            <span className="mono">CPU &gt; {r.cpuThresholdPercent}% · {r.sampleRateHz}Hz</span>
+                          </div>
+                        ))
+                      )}
+                    </section>
+                  </div>
+                </div>
+              </>
+            )}
+          </div>
+        </main>
+      </div>
+
+      <SettingsModal
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        policy={policy}
+        onPolicySaved={(p) => setPolicy(p)}
+        onSimulated={async () => {
+          setSettingsOpen(false);
+          await handleSimulate("code_anomaly");
+        }}
+        onCleared={async () => {
+          setSettingsOpen(false);
+          await handleClearDemo();
+        }}
+        onBundlesChanged={() => void refreshHostData(selectedHostId)}
+      />
+
+      <McpModal
+        open={mcpOpen}
+        onClose={() => setMcpOpen(false)}
+        desktopState={desktopState}
+        systemInfo={systemInfo}
+      />
+    </div>
+  );
+}

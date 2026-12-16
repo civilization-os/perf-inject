@@ -1,0 +1,419 @@
+import { useEffect, useState } from "react";
+import { Download, FolderOpen, Globe2, ShieldCheck, Trash2, Upload, X } from "lucide-react";
+import {
+  api,
+  type BundleInfo,
+  type HealthGuardPolicy,
+  type PresetBundleSource,
+  type ProxyMode,
+  type ProxySettings,
+} from "../api";
+
+interface SettingsModalProps {
+  open: boolean;
+  onClose: () => void;
+  policy: HealthGuardPolicy | null;
+  onPolicySaved: (p: HealthGuardPolicy) => void;
+  onSimulated: () => Promise<void>;
+  onCleared: () => Promise<void>;
+  onBundlesChanged: () => void;
+}
+
+type SettingsTab = "proxy" | "bundles" | "guard";
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+export function SettingsModal({
+  open,
+  onClose,
+  policy,
+  onPolicySaved,
+  onSimulated,
+  onCleared,
+  onBundlesChanged,
+}: SettingsModalProps) {
+  const [tab, setTab] = useState<SettingsTab>("proxy");
+  const [proxy, setProxy] = useState<ProxySettings>({
+    mode: "system",
+    url: "",
+    bypassRules: "localhost,127.0.0.1",
+    username: "",
+    password: "",
+  });
+  const [proxyMsg, setProxyMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [testingProxy, setTestingProxy] = useState(false);
+
+  const [bundles, setBundles] = useState<BundleInfo[]>([]);
+  const [presets, setPresets] = useState<PresetBundleSource[]>([]);
+  const [userDir, setUserDir] = useState("");
+  const [customUrl, setCustomUrl] = useState("");
+  const [bundleBusy, setBundleBusy] = useState("");
+
+  const [policyDraft, setPolicyDraft] = useState<HealthGuardPolicy | null>(policy);
+
+  useEffect(() => {
+    setPolicyDraft(policy);
+  }, [policy]);
+
+  const loadData = async () => {
+    const [sRes, bRes] = await Promise.all([api.getSettings(), api.getBundles()]);
+    setProxy(sRes.proxy);
+    setBundles(bRes.bundles);
+    setPresets(bRes.presets);
+    setUserDir(bRes.userDir);
+  };
+
+  useEffect(() => {
+    if (open) {
+      void loadData();
+      setProxyMsg(null);
+    }
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleSaveProxy = async () => {
+    await api.saveProxy(proxy);
+    await window.perfInjectDesktop?.applyProxy(proxy);
+    setProxyMsg({ ok: true, text: "代理设置已保存并生效" });
+  };
+
+  const handleTestProxy = async () => {
+    setTestingProxy(true);
+    setProxyMsg(null);
+    try {
+      const res = await api.testProxy(proxy);
+      if (res.ok) {
+        setProxyMsg({ ok: true, text: `代理连通正常 (${res.latencyMs ?? 0}ms, HTTP ${res.statusCode ?? 200})` });
+      } else {
+        setProxyMsg({ ok: false, text: res.error || "连接失败" });
+      }
+    } finally {
+      setTestingProxy(false);
+    }
+  };
+
+  const handleDownloadPreset = async (url: string, name: string) => {
+    setBundleBusy(`正在下载 ${name}...`);
+    try {
+      await api.downloadBundle(url, name, proxy);
+      await loadData();
+      onBundlesChanged();
+    } catch (e) {
+      setBundleBusy(`下载失败: ${e instanceof Error ? e.message : String(e)}`);
+      return;
+    }
+    setBundleBusy("");
+  };
+
+  const handleImportFile = async () => {
+    const filePath = await window.perfInjectDesktop?.pickBundleFile();
+    if (!filePath) return;
+    setBundleBusy("正在导入本地包...");
+    try {
+      await api.importBundle(filePath);
+      await loadData();
+      onBundlesChanged();
+    } finally {
+      setBundleBusy("");
+    }
+  };
+
+  return (
+    <div
+      className="modal-backdrop"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <section className="modal-dialog" role="dialog" aria-modal="true">
+        <header className="modal-header">
+          <div>
+            <strong style={{ fontSize: 15 }}>应用设置与 Agent 离线包</strong>
+            <div style={{ fontSize: 11.5, color: "var(--muted)" }}>
+              管理网络代理、Linux 采集包及 eBPF 健康度防抢占策略
+            </div>
+          </div>
+          <button className="btn" onClick={onClose} style={{ padding: 6 }}>
+            <X size={16} />
+          </button>
+        </header>
+
+        <div style={{ padding: "10px 18px 0", borderBottom: "1px solid var(--border)" }}>
+          <div className="segmented">
+            <button className={`seg-btn ${tab === "proxy" ? "active" : ""}`} onClick={() => setTab("proxy")}>
+              <Globe2 size={13.5} /> 网络代理
+            </button>
+            <button className={`seg-btn ${tab === "bundles" ? "active" : ""}`} onClick={() => setTab("bundles")}>
+              <Download size={13.5} /> Agent 离线包 ({bundles.length})
+            </button>
+            <button className={`seg-btn ${tab === "guard" ? "active" : ""}`} onClick={() => setTab("guard")}>
+              <ShieldCheck size={13.5} /> 看护策略与演练
+            </button>
+          </div>
+        </div>
+
+        <div className="modal-body">
+          {tab === "proxy" && (
+            <div className="card">
+              <div className="card-title">
+                <span>标准网络代理配置</span>
+                <span style={{ fontSize: 11, color: "var(--muted)" }}>作用于桌面网络及 Agent 包下载</span>
+              </div>
+
+              <div className="segmented" style={{ marginBottom: 12 }}>
+                {([
+                  ["system", "跟随系统"],
+                  ["direct", "直连"],
+                  ["fixed", "手动代理"],
+                ] as Array<[ProxyMode, string]>).map(([mode, label]) => (
+                  <button
+                    key={mode}
+                    className={`seg-btn ${proxy.mode === mode ? "active" : ""}`}
+                    onClick={() => setProxy({ ...proxy, mode })}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+
+              {proxy.mode === "fixed" && (
+                <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>代理地址 (HTTP / HTTPS / SOCKS5)</span>
+                    <input
+                      className="input mono"
+                      placeholder="http://127.0.0.1:7890"
+                      value={proxy.url}
+                      onChange={(e) => setProxy({ ...proxy, url: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>绕过规则 (Bypass)</span>
+                    <input
+                      className="input mono"
+                      placeholder="localhost,127.0.0.1,10.*"
+                      value={proxy.bypassRules}
+                      onChange={(e) => setProxy({ ...proxy, bypassRules: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>用户名（可选）</span>
+                    <input
+                      className="input"
+                      value={proxy.username}
+                      onChange={(e) => setProxy({ ...proxy, username: e.target.value })}
+                    />
+                  </label>
+                  <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                    <span style={{ fontSize: 11.5, color: "var(--muted)" }}>密码（可选）</span>
+                    <input
+                      className="input"
+                      type="password"
+                      value={proxy.password}
+                      onChange={(e) => setProxy({ ...proxy, password: e.target.value })}
+                    />
+                  </label>
+                </div>
+              )}
+
+              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 14, gap: 10, flexWrap: "wrap" }}>
+                <div style={{ display: "flex", gap: 8 }}>
+                  <button className="btn" onClick={() => void handleTestProxy()} disabled={testingProxy}>
+                    {testingProxy ? "测试中..." : "测试代理连通性"}
+                  </button>
+                  <button className="btn btn-primary" onClick={() => void handleSaveProxy()}>
+                    保存并应用代理
+                  </button>
+                </div>
+                {proxyMsg && (
+                  <span className={`pill ${proxyMsg.ok ? "green" : "red"}`}>{proxyMsg.text}</span>
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "bundles" && (
+            <>
+              <div className="card">
+                <div className="card-title">
+                  <span>已就绪的 Linux Agent 压缩包</span>
+                  {window.perfInjectDesktop?.pickBundleFile && (
+                    <button className="btn" onClick={() => void handleImportFile()}>
+                      <FolderOpen size={13} /> 从本地导入 (.tar.gz / .zip)
+                    </button>
+                  )}
+                </div>
+
+                {bundleBusy && <div className="pill blue" style={{ marginBottom: 10 }}>{bundleBusy}</div>}
+
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>压缩包文件名</th>
+                      <th>架构</th>
+                      <th>大小</th>
+                      <th>来源</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {bundles.map((b) => (
+                      <tr key={b.name}>
+                        <td className="mono">{b.name}</td>
+                        <td><span className="pill blue mono">{b.arch}</span></td>
+                        <td className="mono">{formatBytes(b.sizeBytes)}</td>
+                        <td>
+                          <span className={`pill ${b.source === "builtin" ? "green" : "amber"}`}>
+                            {b.source === "builtin" ? "内置即用" : "用户导入/下载"}
+                          </span>
+                        </td>
+                        <td>
+                          {b.source === "user" && (
+                            <button
+                              className="btn btn-danger"
+                              style={{ padding: "2px 7px" }}
+                              onClick={() => void api.deleteBundle(b.name).then(() => { void loadData(); onBundlesChanged(); })}
+                            >
+                              <Trash2 size={12} /> 删除
+                            </button>
+                          )}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                <div className="mono" style={{ fontSize: 11, color: "var(--muted)", marginTop: 8 }}>
+                  用户离线包目录：{userDir}
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-title">
+                  <span>通过代理下载其他官方 eBPF 压缩包（可选）</span>
+                </div>
+                {presets.map((p) => (
+                  <div
+                    key={p.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 10,
+                      padding: "8px 0",
+                      borderBottom: "1px solid var(--border)",
+                    }}
+                  >
+                    <div>
+                      <div className="mono" style={{ fontWeight: 600 }}>{p.name}</div>
+                      <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{p.description}</div>
+                    </div>
+                    <button className="btn" onClick={() => void handleDownloadPreset(p.url, p.name)}>
+                      <Download size={13} /> 下载
+                    </button>
+                  </div>
+                ))}
+
+                <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
+                  <input
+                    className="input mono"
+                    style={{ flex: 1 }}
+                    placeholder="或粘贴自定义 .tar.gz / .zip 下载地址..."
+                    value={customUrl}
+                    onChange={(e) => setCustomUrl(e.target.value)}
+                  />
+                  <button
+                    className="btn btn-primary"
+                    disabled={!customUrl.trim()}
+                    onClick={() => void handleDownloadPreset(customUrl.trim(), "")}
+                  >
+                    <Upload size={13} /> 拉取入库
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+
+          {tab === "guard" && (
+            <>
+              <div className="card">
+                <div className="card-title">
+                  <span>eBPF 健康度防抢占看护阈值</span>
+                  <button
+                    className="btn btn-primary"
+                    onClick={async () => {
+                      if (!policyDraft) return;
+                      const res = await api.updateHealthPolicy(policyDraft);
+                      onPolicySaved(res.policy);
+                    }}
+                  >
+                    保存策略
+                  </button>
+                </div>
+                {policyDraft && (
+                  <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>软降频 Agent CPU (%)</span>
+                      <input
+                        className="input"
+                        type="number"
+                        step="0.5"
+                        value={policyDraft.softAgentCpuPercent}
+                        onChange={(e) => setPolicyDraft({ ...policyDraft, softAgentCpuPercent: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>硬熔断 Agent CPU (%)</span>
+                      <input
+                        className="input"
+                        type="number"
+                        step="0.5"
+                        value={policyDraft.hardAgentCpuPercent}
+                        onChange={(e) => setPolicyDraft({ ...policyDraft, hardAgentCpuPercent: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>Agent 内存上限 (MB)</span>
+                      <input
+                        className="input"
+                        type="number"
+                        value={policyDraft.maxAgentMemMb}
+                        onChange={(e) => setPolicyDraft({ ...policyDraft, maxAgentMemMb: Number(e.target.value) })}
+                      />
+                    </label>
+                    <label style={{ display: "flex", flexDirection: "column", gap: 4 }}>
+                      <span style={{ fontSize: 11.5, color: "var(--muted)" }}>宿主机最低保留空闲 (%)</span>
+                      <input
+                        className="input"
+                        type="number"
+                        value={policyDraft.minHostIdlePercent}
+                        onChange={(e) => setPolicyDraft({ ...policyDraft, minHostIdlePercent: Number(e.target.value) })}
+                      />
+                    </label>
+                  </div>
+                )}
+              </div>
+
+              <div className="card">
+                <div className="card-title">
+                  <span>离线演练与数据清理</span>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button className="btn" onClick={() => void onSimulated()}>
+                    生成 10h 异常演练样本
+                  </button>
+                  <button className="btn btn-danger" onClick={() => void onCleared()}>
+                    <Trash2 size={13} /> 清空全部数据与演练主机
+                  </button>
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+      </section>
+    </div>
+  );
+}

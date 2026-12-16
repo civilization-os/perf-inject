@@ -1,0 +1,54 @@
+{
+  "name": "perf-inject",
+  "version": "1.0.0",
+  "description": "面向超长周期性能诊断的 eBPF 热注入、健康度看护、火焰图看板与 AI MCP 平台",
+  "author": "civilization-os contributors",
+  "license": "MIT",
+  "homepage": "https://github.com/civilization-os/perf-inject#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/civilization-os/perf-inject.git"
+  },
+  "bugs": {
+    "url": "https://github.com/civilization-os/perf-inject/issues"
+  },
+  "type": "module",
+  "main": "desktop-dist/main.js",
+  "bin": {
+    "perf-inject": "build/index.js"
+  },
+  "scripts": {
+    "clean": "node -e \"for (const dir of ['build','desktop-dist']) fs.rmSync(dir, { recursive: true, force: true })\"",
+    "install:all": "npm install && npm --prefix ui install",
+    "build": "npm run clean && npm run build:ui && npm run build:server && npm run build:desktop",
+    "build:ui": "npm --prefix ui run build",
+    "build:server": "tsc -p tsconfig.json",
+    "build:desktop": "tsc -p desktop/tsconfig.json",
+    "start": "npm run desktop:dev",
+    "desktop:dev": "npm run build && electron .",
+    "desktop:pack": "npm run build && electron-builder --dir --win",
+    "desktop:dist": "npm run build && electron-builder --win nsis --publish never",
+    "mcp:bridge": "node build/index.js",
+    "daemon:dev": "npm run build:server && node build/daemon.js",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p desktop/tsconfig.json --noEmit && npm --prefix ui exec -- tsc -p ui/tsconfig.app.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.9.0",
+    "sirv": "^3.0.0",
+    "ssh2": "^1.16.0",
+    "ws": "^8.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ssh2": "^1.15.0",
+    "@types/ws": "^8.18.1",
+    "electron": "^35.0.0",
+    "electron-builder": "^26.0.12",
+    "typescript": "^5.7.0",
+    "vitest": "^3.1.0"
+  },
+  "engines": {
+    "node": ">=20.19.0"
+  }
+}

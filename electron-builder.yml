@@ -1,0 +1,57 @@
+appId: io.perfinject.desktop
+productName: PerfInject Desktop
+copyright: Copyright © 2026 PerfInject
+
+directories:
+  output: release
+  buildResources: desktop/resources
+
+files:
+  - build/**/*
+  - desktop-dist/**/*
+  - ui/dist/**/*
+  - package.json
+  - node_modules/**/*
+
+extraResources:
+  - from: desktop/resources/icon.png
+    to: icon.png
+  - from: bundles
+    to: bundles
+
+extraFiles:
+  - from: desktop/bridge/perf-inject-bridge.cmd
+    to: perf-inject-bridge.cmd
+
+asar: true
+compression: normal
+npmRebuild: false
+
+win:
+  target:
+    - target: nsis
+      arch:
+        - x64
+  icon: desktop/resources/icon.ico
+  artifactName: PerfInject-Setup-${version}-${arch}.${ext}
+  requestedExecutionLevel: asInvoker
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowElevation: true
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: always
+  createStartMenuShortcut: true
+  shortcutName: PerfInject Desktop
+  uninstallDisplayName: PerfInject Desktop
+  installerIcon: desktop/resources/icon.ico
+  uninstallerIcon: desktop/resources/icon.ico
+  installerHeaderIcon: desktop/resources/icon.ico
+  runAfterFinish: true
+  deleteAppDataOnUninstall: false
+  include: desktop/installer/installer.nsh
+  installerLanguages:
+    - zh_CN
+    - en_US
+  language: 2052

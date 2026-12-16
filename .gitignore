@@ -1,0 +1,10 @@
+node_modules/
+ui/node_modules/
+build/
+desktop-dist/
+ui/dist/
+release/
+agent-linux/dist/
+*.log
+coverage/
+.reasonix/

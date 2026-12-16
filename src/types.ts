@@ -1,0 +1,250 @@
+export type EnvironmentTier = "prod" | "staging" | "test" | "local";
+
+export type InjectionMode = "ai" | "manual" | "auto_script";
+
+export type SupportedLanguage =
+  | "go"
+  | "cpp"
+  | "rust"
+  | "python"
+  | "java"
+  | "nodejs"
+  | "ruby"
+  | "php"
+  | "dotnet"
+  | "unknown";
+
+export type SymbolReadiness = "full" | "partial" | "limited";
+
+export interface LanguageProbeResult {
+  language: SupportedLanguage;
+  runtimeVersion?: string;
+  readiness: SymbolReadiness;
+  mechanism: string;
+  warnings: string[];
+  recommendedFlags: string[];
+}
+
+export interface HostProfile {
+  id: string;
+  name: string;
+  environment: EnvironmentTier;
+  host: string;
+  port: number;
+  username: string;
+  authType: "password" | "privateKey" | "local" | "simulated";
+  password?: string;
+  privateKeyPath?: string;
+  tags: string[];
+  connected: boolean;
+  lastCheckedAt?: number;
+}
+
+export interface PreflightReport {
+  hostId: string;
+  ok: boolean;
+  kernelVersion: string;
+  arch: string;
+  btfSupported: boolean;
+  hasPrivilege: boolean;
+  privilegeDetail: string;
+  cpuCores: number;
+  freeMemMb: number;
+  availableRuntimes: string[];
+  issues: string[];
+  checkedAt: number;
+}
+
+export interface ThreadInfo {
+  tid: number;
+  name: string;
+  state: string;
+  cpuPercent: number;
+  rssMb: number;
+}
+
+export interface ProcessInContainer {
+  pid: number;
+  comm: string;
+  cmdline: string;
+  cpuPercent: number;
+  memPercent: number;
+  rssMb: number;
+  languageProbe: LanguageProbeResult;
+  threads: ThreadInfo[];
+}
+
+export interface ContainerNode {
+  id: string;
+  name: string;
+  runtime: "docker" | "containerd" | "podman" | "host";
+  image: string;
+  status: string;
+  cpuPercent: number;
+  memMb: number;
+  processes: ProcessInContainer[];
+}
+
+export interface AutoScriptRule {
+  id: string;
+  name: string;
+  hostId: string;
+  enabled: boolean;
+  cpuThresholdPercent: number;
+  sustainSeconds: number;
+  sampleRateHz: number;
+  durationMinutes: number;
+  targetPattern: string;
+  lastTriggeredAt?: number;
+}
+
+export interface HealthGuardPolicy {
+  softAgentCpuPercent: number;
+  hardAgentCpuPercent: number;
+  maxAgentMemMb: number;
+  minHostIdlePercent: number;
+  downgradeSampleRateHz: number;
+  autoTripEnabled: boolean;
+}
+
+export type HealthGuardStatus = "healthy" | "throttled" | "tripped" | "stopped";
+
+export interface AgentHealthSnapshot {
+  sessionId: string;
+  hostId: string;
+  status: HealthGuardStatus;
+  agentCpuPercent: number;
+  agentMemMb: number;
+  hostIdlePercent: number;
+  droppedSamples: number;
+  currentSampleRateHz: number;
+  reason?: string;
+  timestamp: number;
+}
+
+export interface InjectionRequest {
+  hostId: string;
+  mode: InjectionMode;
+  containerId?: string;
+  containerName?: string;
+  pids?: number[];
+  tids?: number[];
+  sampleRateHz?: number;
+  listenPort?: number;
+  useSshTunnel?: boolean;
+  bundleName?: string;
+  triggeredBy?: string;
+  policyOverride?: Partial<HealthGuardPolicy>;
+}
+
+export interface InjectionSession {
+  id: string;
+  hostId: string;
+  mode: InjectionMode;
+  containerId?: string;
+  containerName?: string;
+  pids: number[];
+  tids: number[];
+  sampleRateHz: number;
+  remoteWorkDir: string;
+  remoteAgentPid?: number;
+  listenPort: number;
+  tunnelLocalPort?: number;
+  status: "running" | "throttled" | "tripped" | "stopped";
+  startedAt: number;
+  stoppedAt?: number;
+  triggeredBy: string;
+  bundlePath: string;
+}
+
+export interface FoldedStackEntry {
+  stack: string;
+  value: number;
+}
+
+export interface FlameNode {
+  name: string;
+  value: number;
+  selfValue: number;
+  diffPercent?: number;
+  children: FlameNode[];
+}
+
+export interface TopFunctionStat {
+  functionName: string;
+  moduleName: string;
+  selfValue: number;
+  totalValue: number;
+  selfPercent: number;
+  totalPercent: number;
+}
+
+export interface TargetMetricPoint {
+  timestamp: number;
+  hostId: string;
+  sessionId: string;
+  pid: number;
+  processName: string;
+  cpuPercent: number;
+  memMb: number;
+  activeThreads: number;
+  topFunction: string;
+  isSpike: boolean;
+  spikeWindowId?: string;
+}
+
+export type AttributionVerdict = "code_anomaly" | "business_scaling" | "mixed";
+
+export interface SpikeWindow {
+  id: string;
+  hostId: string;
+  sessionId: string;
+  pid: number;
+  processName: string;
+  startTime: number;
+  endTime?: number;
+  peakCpuPercent: number;
+  baselineCpuPercent: number;
+  peakMemMb: number;
+  status: "active" | "closed";
+  verdict?: AttributionVerdict;
+  skewScore?: number;
+  summary?: string;
+}
+
+export interface ProfileDiffEntry {
+  functionName: string;
+  baselinePercent: number;
+  spikePercent: number;
+  deltaPercent: number;
+  ratio: number;
+}
+
+export interface SpikeAnalysisReport {
+  spikeWindow: SpikeWindow;
+  verdict: AttributionVerdict;
+  confidence: number;
+  skewScore: number;
+  baselineCpuAvg: number;
+  spikeCpuAvg: number;
+  topRegressions: ProfileDiffEntry[];
+  topHotCallstacks: FoldedStackEntry[];
+  diagnosis: string[];
+}
+
+export interface BridgeIngestPayload {
+  sessionId: string;
+  hostId: string;
+  pid: number;
+  processName: string;
+  timestamp?: number;
+  cpuPercent: number;
+  memMb: number;
+  activeThreads: number;
+  agentCpuPercent: number;
+  agentMemMb: number;
+  hostIdlePercent: number;
+  droppedSamples?: number;
+  foldedStacks?: FoldedStackEntry[];
+  pprofBase64?: string;
+}

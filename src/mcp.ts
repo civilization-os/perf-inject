@@ -1,0 +1,362 @@
+import { exec } from "node:child_process";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import type { PerfInjectContext } from "./runtime.js";
+
+export const PERF_TOOL_DEFINITIONS = [
+  {
+    name: "perf_list_hosts",
+    description: "列出按环境（prod/staging/test/local）分组的受管宿主机节点",
+    inputSchema: {
+      type: "object",
+      properties: {
+        environment: {
+          type: "string",
+          enum: ["prod", "staging", "test", "local"],
+          description: "可选，按环境筛选主机",
+        },
+      },
+    },
+  },
+  {
+    name: "perf_preflight",
+    description: "在注入 eBPF 前检查目标 Linux 宿主机内核版本(>=4.19)、BTF 支持、权限(root/CAP_BPF)与容器运行时",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "目标主机 ID（如 prod-order-01）" },
+      },
+      required: ["hostId"],
+    },
+  },
+  {
+    name: "perf_discover_containers",
+    description: "两级探测目标主机：1级返回容器列表，2级返回容器内可监控进程、线程(TID)以及运行语言符号就绪度",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "目标主机 ID" },
+      },
+      required: ["hostId"],
+    },
+  },
+  {
+    name: "perf_inject",
+    description: "以 AI 模式向目标主机/容器/线程热部署 eBPF 压缩包并启动低开销持续剖析，受健康度看护策略保护",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "目标主机 ID" },
+        containerId: { type: "string", description: "可选，限定采集的容器 ID" },
+        containerName: { type: "string", description: "可选，限定采集的容器名称" },
+        pids: { type: "array", items: { type: "number" }, description: "可选，限定采集的 PID 列表" },
+        tids: { type: "array", items: { type: "number" }, description: "可选，限定关注的线程 TID 列表" },
+        sampleRateHz: { type: "number", description: "采样频率，推荐 19Hz（默认 19）" },
+        useSshTunnel: { type: "boolean", description: "是否通过 SSH 隧道回传数据（默认 true）" },
+      },
+      required: ["hostId"],
+    },
+  },
+  {
+    name: "perf_stop_inject",
+    description: "停止指定的 eBPF 采集会话并清理远端临时目录",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "注入会话 ID" },
+        cleanup: { type: "boolean", description: "是否清理远端临时解压目录（默认 true）" },
+      },
+      required: ["sessionId"],
+    },
+  },
+  {
+    name: "perf_agent_health",
+    description: "查看 eBPF Agent 自身健康度看护状态（CPU%、内存、丢包、是否发生自动降频或熔断停采）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "可选，指定会话 ID" },
+      },
+    },
+  },
+  {
+    name: "perf_update_health_policy",
+    description: "动态调整 eBPF 健康度防抢占守卫阈值（软降频阈值、硬熔断阈值、宿主机最低保留空闲 CPU）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        softAgentCpuPercent: { type: "number" },
+        hardAgentCpuPercent: { type: "number" },
+        maxAgentMemMb: { type: "number" },
+        minHostIdlePercent: { type: "number" },
+        autoTripEnabled: { type: "boolean" },
+      },
+    },
+  },
+  {
+    name: "perf_list_anomaly_windows",
+    description: "列出长周期任务（如 10 小时）中自动捕获到的资源飙升异常窗口 (SpikeWindow)，无需 AI 手动轮询",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "可选，按主机筛选" },
+      },
+    },
+  },
+  {
+    name: "perf_analyze_spike",
+    description: "对指定异常飙升窗口执行 Baseline vs Spike 调用栈 Diff 对比，输出究竟是“代码热点畸变”还是“业务正常放大”的归因结论",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spikeWindowId: { type: "string", description: "异常窗口 ID（如 spk_xxx）" },
+      },
+      required: ["spikeWindowId"],
+    },
+  },
+  {
+    name: "perf_get_flamegraph_summary",
+    description: "获取剪枝后的 Top-N 热点函数与调用栈摘要，供 AI 定位性能瓶颈",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string" },
+        pid: { type: "number" },
+        spikeWindowId: { type: "string" },
+        mode: { type: "string", enum: ["normal", "diff"] },
+      },
+    },
+  },
+  {
+    name: "perf_simulate_10h_demo",
+    description: "生成 10 小时任务中局部 2.5 小时飙升的演练样本，用于验证 AI 归因分析与火焰图看板联动",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string" },
+        scenario: { type: "string", enum: ["code_anomaly", "business_scaling"] },
+      },
+    },
+  },
+  {
+    name: "perf_clear_demo",
+    description: "清空当前演示或历史采集数据（指标时间线、飙升窗口、火焰图缓存及健康快照）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "可选，仅清空指定主机数据；不传则全部清空" },
+      },
+    },
+  },
+  {
+    name: "perf_open_dashboard",
+    description: "打开本地 PerfInject 可视化火焰图看板 URL",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spikeWindowId: { type: "string", description: "可选，直接定位到指定飙升窗口" },
+      },
+    },
+  },
+] as const;
+
+export const PERF_RESOURCES = [
+  {
+    uri: "mcp://perf/hosts",
+    name: "Managed Host Environments",
+    description: "按环境分组的受管主机连接列表",
+    mimeType: "application/json",
+  },
+  {
+    uri: "mcp://perf/health",
+    name: "eBPF Health Guard Status",
+    description: "当前 eBPF Agent 资源看护策略与健康快照",
+    mimeType: "application/json",
+  },
+  {
+    uri: "mcp://perf/spikes",
+    name: "Captured Anomaly Spike Windows",
+    description: "长周期任务中自动捕获的资源飙升窗口索引",
+    mimeType: "application/json",
+  },
+] as const;
+
+export function readPerfResource(ctx: PerfInjectContext, uri: string) {
+  if (uri === "mcp://perf/hosts") {
+    return {
+      contents: [{ uri, mimeType: "application/json", text: JSON.stringify(ctx.injector.listHosts(), null, 2) }],
+    };
+  }
+  if (uri === "mcp://perf/health") {
+    return {
+      contents: [{
+        uri,
+        mimeType: "application/json",
+        text: JSON.stringify({ policy: ctx.healthGuard.getPolicy(), snapshots: ctx.healthGuard.getLatest() }, null, 2),
+      }],
+    };
+  }
+  if (uri === "mcp://perf/spikes") {
+    return {
+      contents: [{ uri, mimeType: "application/json", text: JSON.stringify(ctx.targetMonitor.listSpikeWindows(), null, 2) }],
+    };
+  }
+  throw new McpError(ErrorCode.InvalidParams, `Unknown resource URI: ${uri}`);
+}
+
+export async function executePerfTool(
+  ctx: PerfInjectContext,
+  name: string,
+  rawArgs: Record<string, unknown>,
+  getDashboardUrl: () => string
+) {
+  const args = rawArgs ?? {};
+  try {
+    switch (name) {
+      case "perf_list_hosts": {
+        const env = typeof args.environment === "string" ? (args.environment as any) : undefined;
+        return okJson(ctx.injector.listHosts(env));
+      }
+      case "perf_preflight": {
+        const hostId = requireStr(args.hostId, "hostId");
+        return okJson(await ctx.injector.runPreflight(hostId));
+      }
+      case "perf_discover_containers": {
+        const hostId = requireStr(args.hostId, "hostId");
+        return okJson(await ctx.injector.discoverContainers(hostId));
+      }
+      case "perf_inject": {
+        const hostId = requireStr(args.hostId, "hostId");
+        const session = await ctx.injector.startInjection({
+          hostId,
+          mode: "ai",
+          containerId: typeof args.containerId === "string" ? args.containerId : undefined,
+          containerName: typeof args.containerName === "string" ? args.containerName : undefined,
+          pids: Array.isArray(args.pids) ? args.pids.map(Number) : undefined,
+          tids: Array.isArray(args.tids) ? args.tids.map(Number) : undefined,
+          sampleRateHz: typeof args.sampleRateHz === "number" ? args.sampleRateHz : 19,
+          useSshTunnel: typeof args.useSshTunnel === "boolean" ? args.useSshTunnel : true,
+          triggeredBy: "AI-MCP",
+        });
+        ctx.bridge.emit("ingested", { session });
+        return okJson(session);
+      }
+      case "perf_stop_inject": {
+        const sessionId = requireStr(args.sessionId, "sessionId");
+        const cleanup = typeof args.cleanup === "boolean" ? args.cleanup : true;
+        const stopped = await ctx.injector.stopInjection(sessionId, cleanup);
+        ctx.bridge.emit("ingested", { stopped });
+        return okJson(stopped);
+      }
+      case "perf_agent_health": {
+        const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
+        return okJson({
+          policy: ctx.healthGuard.getPolicy(),
+          snapshots: ctx.healthGuard.getLatest(sessionId),
+        });
+      }
+      case "perf_update_health_policy": {
+        return okJson(ctx.healthGuard.updatePolicy(args));
+      }
+      case "perf_list_anomaly_windows": {
+        const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
+        return okJson(ctx.targetMonitor.listSpikeWindows(hostId));
+      }
+      case "perf_analyze_spike": {
+        const spikeWindowId = requireStr(args.spikeWindowId, "spikeWindowId");
+        return okJson(ctx.targetMonitor.analyzeSpikeWindow(spikeWindowId));
+      }
+      case "perf_get_flamegraph_summary": {
+        const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
+        const pid = typeof args.pid === "number" ? args.pid : undefined;
+        const spikeWindowId = typeof args.spikeWindowId === "string" ? args.spikeWindowId : undefined;
+        const mode = args.mode === "diff" ? "diff" : "normal";
+        const res = ctx.targetMonitor.getFlameGraph({ hostId, pid, spikeWindowId, mode });
+        return okJson({
+          sampleCount: res.sampleCount,
+          topFunctions: res.topFunctions,
+        });
+      }
+      case "perf_simulate_10h_demo": {
+        const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
+        const scenario = args.scenario === "business_scaling" ? "business_scaling" : "code_anomaly";
+        return okJson(await ctx.bridge.simulateTenHourScenario({ hostId, scenario }));
+      }
+      case "perf_clear_demo": {
+        const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
+        ctx.targetMonitor.resetHost(hostId);
+        if (!hostId) {
+          ctx.healthGuard.clearAll();
+          ctx.injector.clearSessions(false);
+          ctx.injector.clearSimulatedHosts();
+        } else {
+          ctx.injector.clearSessions(true);
+        }
+        ctx.bridge.emit("cleared", { hostId: hostId ?? null, timestamp: Date.now() });
+        return okJson({ ok: true, clearedHostId: hostId ?? "all" });
+      }
+      case "perf_open_dashboard": {
+        const base = getDashboardUrl();
+        const spike = typeof args.spikeWindowId === "string" ? `?spike=${encodeURIComponent(args.spikeWindowId)}` : "";
+        const targetUrl = `${base}${spike}`;
+        if (process.env.PERF_INJECT_DESKTOP_MANAGED !== "1") {
+          const cmd = process.platform === "win32" ? `start "" "${targetUrl}"` : `xdg-open "${targetUrl}"`;
+          exec(cmd, () => {});
+        }
+        return okJson({ url: targetUrl });
+      }
+      default:
+        throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+    }
+  } catch (error) {
+    if (error instanceof McpError) throw error;
+    const message = error instanceof Error ? error.message : String(error);
+    return { content: [{ type: "text", text: `Error: ${message}` }], isError: true };
+  }
+}
+
+export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () => string): Server {
+  const server = new Server(
+    { name: "perf-inject", version: "1.0.0" },
+    { capabilities: { tools: {}, resources: {} } }
+  );
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+    tools: [...PERF_TOOL_DEFINITIONS],
+  }));
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+    resources: [...PERF_RESOURCES],
+  }));
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    return readPerfResource(ctx, request.params.uri);
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: rawArgs } = request.params;
+    return await executePerfTool(ctx, name, (rawArgs ?? {}) as Record<string, unknown>, getDashboardUrl);
+  });
+
+  return server;
+}
+
+function requireStr(val: unknown, name: string): string {
+  if (typeof val !== "string" || !val.trim()) {
+    throw new McpError(ErrorCode.InvalidParams, `${name} is required`);
+  }
+  return val.trim();
+}
+
+function okJson(data: unknown) {
+  return {
+    content: [{ type: "text", text: JSON.stringify(data, null, 2) }],
+  };
+}

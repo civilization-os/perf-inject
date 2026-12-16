@@ -1,0 +1,87 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0B1222" />
+      <stop offset="55%" stop-color="#111C33" />
+      <stop offset="100%" stop-color="#172A4A" />
+    </linearGradient>
+
+    <linearGradient id="borderGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55" />
+      <stop offset="50%" stop-color="#38BDF8" stop-opacity="0.15" />
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.45" />
+    </linearGradient>
+
+    <radialGradient id="flameGlow" cx="46%" cy="58%" r="45%">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0" />
+    </radialGradient>
+
+    <linearGradient id="flameGrad" x1="30%" y1="10%" x2="70%" y2="95%">
+      <stop offset="0%" stop-color="#FDE047" />
+      <stop offset="35%" stop-color="#FB923C" />
+      <stop offset="72%" stop-color="#F97316" />
+      <stop offset="100%" stop-color="#DC2626" />
+    </linearGradient>
+
+    <linearGradient id="probeGrad" x1="100%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#E0F2FE" />
+      <stop offset="40%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#0284C7" />
+    </linearGradient>
+
+    <radialGradient id="sparkGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95" />
+      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.7" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- 底座圆角方徽 -->
+  <rect x="24" y="24" width="464" height="464" rx="104" fill="url(#bgGrad)" />
+  <rect x="27" y="27" width="458" height="458" rx="101" fill="none" stroke="url(#borderGrad)" stroke-width="6" />
+  <circle cx="240" cy="288" r="175" fill="url(#flameGlow)" />
+
+  <!-- 主体火焰轮廓（象征 eBPF & FlameGraph） -->
+  <path
+    d="M242 96
+       C262 146, 224 182, 250 220
+       C268 196, 286 170, 290 144
+       C344 186, 368 250, 356 314
+       C344 374, 294 416, 234 416
+       C166 416, 120 366, 124 298
+       C128 228, 178 164, 242 96 Z"
+    fill="url(#flameGrad)"
+  />
+
+  <!-- 火焰图阶梯层次切口（增强 Perf FlameGraph 辨识度） -->
+  <rect x="132" y="346" width="212" height="16" rx="8" fill="#0F182B" opacity="0.9" />
+  <rect x="156" y="310" width="160" height="14" rx="7" fill="#0F182B" opacity="0.85" />
+
+  <!-- 斜向刺入火焰核心的电光青探针 -->
+  <g stroke-linecap="round" stroke-linejoin="round">
+    <!-- 探针发光外晕 -->
+    <line x1="406" y1="106" x2="216" y2="296" stroke="#38BDF8" stroke-width="34" opacity="0.22" />
+    <!-- 探针杆身 -->
+    <line x1="406" y1="106" x2="226" y2="286" stroke="url(#probeGrad)" stroke-width="20" />
+    <!-- 探针尾部握柄翼 -->
+    <line x1="382" y1="82" x2="430" y2="130" stroke="#7DD3FC" stroke-width="16" />
+    <!-- 探针高光芯 -->
+    <line x1="398" y1="114" x2="236" y2="276" stroke="#E0F2FE" stroke-width="6" opacity="0.85" />
+    <!-- 探针尖端三角 -->
+    <polygon points="236,296 216,276 184,328" fill="#E0F2FE" />
+  </g>
+
+  <!-- 注入脉冲光点与电信号环 -->
+  <circle cx="192" cy="320" r="38" fill="url(#sparkGlow)" />
+  <circle cx="192" cy="320" r="10" fill="#FFFFFF" />
+  <polyline
+    points="272,188 294,188 308,158 326,214 342,176 356,188 380,188"
+    fill="none"
+    stroke="#E0F2FE"
+    stroke-width="8"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+    opacity="0.92"
+  />
+</svg>
