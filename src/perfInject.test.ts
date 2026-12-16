@@ -1,5 +1,8 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import zlib from "node:zlib";
-import { describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it } from "vitest";
 import { createPerfInjectContext } from "./runtime.js";
 import { detectProcessLanguage } from "./injector/languageDetector.js";
 import { parsePprofBuffer } from "./profiler/pprofParser.js";
@@ -72,6 +75,20 @@ function buildMinimalGzippedPprof(): Buffer {
   return zlib.gzipSync(rawProfile);
 }
 
+const tmpSliceDirs: string[] = [];
+
+function createTestContext() {
+  const sliceDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-inject-test-slices-"));
+  tmpSliceDirs.push(sliceDir);
+  return createPerfInjectContext(undefined, sliceDir);
+}
+
+afterAll(() => {
+  for (const dir of tmpSliceDirs) {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 describe("PerfInject Core", () => {
   it("能够解码 gzip 压缩的标准 pprof protobuf 数据包", () => {
     const gz = buildMinimalGzippedPprof();
@@ -105,7 +122,7 @@ describe("PerfInject Core", () => {
   });
 
   it("默认干净初始化不含假数据与假主机，且自带内置 Linux Agent 压缩包", () => {
-    const ctx = createPerfInjectContext();
+    const ctx = createTestContext();
     expect(ctx.targetMonitor.getMetrics().length).toBe(0);
     expect(ctx.healthGuard.getLatest().length).toBe(0);
     const bundles = ctx.injector.bundleManager.listBundles();
@@ -114,7 +131,7 @@ describe("PerfInject Core", () => {
   });
 
   it("HealthGuard 能在 eBPF 占用过高时自动降频并在超硬阈值时熔断停采", async () => {
-    const ctx = createPerfInjectContext();
+    const ctx = createTestContext();
     ctx.injector.ensureSimulatedHost("prod-order-01");
     const session = await ctx.injector.startInjection({
       hostId: "prod-order-01",
@@ -154,7 +171,7 @@ describe("PerfInject Core", () => {
   });
 
   it("10小时演练能区分“代码异常热点”与“业务正常等比放大”", async () => {
-    const ctx = createPerfInjectContext();
+    const ctx = createTestContext();
 
     const anomalySim = await ctx.bridge.simulateTenHourScenario({
       hostId: "prod-order-01",
@@ -176,7 +193,7 @@ describe("PerfInject Core", () => {
   });
 
   it("支持容器两级探测（1级容器 -> 2级进程与线程）", async () => {
-    const ctx = createPerfInjectContext();
+    const ctx = createTestContext();
     ctx.injector.ensureSimulatedHost("prod-order-01");
     const containers = await ctx.injector.discoverContainers("prod-order-01");
     expect(containers.length).toBeGreaterThan(0);
@@ -184,7 +201,7 @@ describe("PerfInject Core", () => {
   });
 
   it("支持清空 Demo 与缓存采集数据，并支持删除演练主机", async () => {
-    const ctx = createPerfInjectContext();
+    const ctx = createTestContext();
     await ctx.bridge.simulateTenHourScenario({ hostId: "prod-order-01", scenario: "code_anomaly" });
     expect(ctx.targetMonitor.getMetrics().length).toBeGreaterThan(0);
     expect(ctx.targetMonitor.listSpikeWindows().length).toBeGreaterThan(0);
@@ -202,8 +219,8 @@ describe("PerfInject Core", () => {
   });
 
   it("端口被占用时 startPerfHttpServer 能平滑回退而不会触发 WebSocket 未捕获异常", async () => {
-    const ctx1 = createPerfInjectContext();
-    const ctx2 = createPerfInjectContext();
+    const ctx1 = createTestContext();
+    const ctx2 = createTestContext();
     const s1 = await startPerfHttpServer(ctx1, { port: 14590 });
     const s2 = await startPerfHttpServer(ctx2, { port: 14590 });
     try {
@@ -230,7 +247,7 @@ describe("PerfInject Core", () => {
   });
 
   it("支持读取注入会话远程日志、操作审计日志与目标进程语言关联", async () => {
-    const ctx = createPerfInjectContext();
+    const ctx = createTestContext();
     ctx.injector.ensureSimulatedHost("prod-order-01");
     await ctx.injector.discoverContainers("prod-order-01");
     const session = await ctx.injector.startInjection({
@@ -257,5 +274,99 @@ describe("PerfInject Core", () => {
     expect(logRes.sessionId).toBe(session.id);
     expect(logRes.content).toContain("perf-inject-agent");
     expect(Array.isArray(ctx.injector.listOpLogs("prod-order-01"))).toBe(true);
+  });
+
+  it("支持自定义注入时间分片配置、本机分片落盘翻页以及按 注入会话+分片/latest 查看火焰图", async () => {
+    const sliceDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-inject-slices-persist-"));
+    tmpSliceDirs.push(sliceDir);
+    const ctx = createPerfInjectContext(undefined, sliceDir);
+    ctx.injector.ensureSimulatedHost("prod-order-01");
+
+    const session = await ctx.injector.startInjection({
+      hostId: "prod-order-01",
+      mode: "manual",
+      pids: [10842],
+      reportIntervalSec: 10,
+      sliceDurationSec: 60,
+    });
+    expect(session.reportIntervalSec).toBe(10);
+    expect(session.sliceDurationSec).toBe(60);
+    ctx.targetMonitor.configureSessionSlice(session.id, session.sliceDurationSec);
+
+    const t0 = 1_700_000_040_000;
+    ctx.bridge.ingest({
+      sessionId: session.id,
+      hostId: "prod-order-01",
+      pid: 10842,
+      processName: "order-engine",
+      cpuPercent: 18,
+      memMb: 1200,
+      activeThreads: 8,
+      agentCpuPercent: 0.5,
+      agentMemMb: 30,
+      hostIdlePercent: 75,
+      timestamp: t0,
+      foldedStacks: [{ stack: "runtime.main;order.Handler", value: 15 }],
+    });
+    ctx.bridge.ingest({
+      sessionId: session.id,
+      hostId: "prod-order-01",
+      pid: 10842,
+      processName: "order-engine",
+      cpuPercent: 48,
+      memMb: 1350,
+      activeThreads: 12,
+      agentCpuPercent: 0.6,
+      agentMemMb: 32,
+      hostIdlePercent: 52,
+      timestamp: t0 + 65_000,
+      foldedStacks: [{ stack: "runtime.main;order.HotLoop", value: 45 }],
+    });
+    ctx.bridge.ingest({
+      sessionId: session.id,
+      hostId: "prod-order-01",
+      pid: 10842,
+      processName: "order-engine",
+      cpuPercent: 25,
+      memMb: 1300,
+      activeThreads: 9,
+      agentCpuPercent: 0.5,
+      agentMemMb: 31,
+      hostIdlePercent: 70,
+      timestamp: t0 + 130_000,
+      foldedStacks: [{ stack: "runtime.main;order.Flush", value: 25 }],
+    });
+
+    const page1 = ctx.targetMonitor.listTimeSlices({ hostId: "prod-order-01", sessionId: session.id, page: 1, pageSize: 2 });
+    expect(page1.total).toBe(3);
+    expect(page1.totalPages).toBe(2);
+    expect(page1.slices.length).toBe(2);
+    expect(page1.slices[0].sliceIndex).toBe(3);
+    const page2 = ctx.targetMonitor.listTimeSlices({ hostId: "prod-order-01", sessionId: session.id, page: 2, pageSize: 2 });
+    expect(page2.slices.length).toBe(1);
+    expect(page2.slices[0].sliceIndex).toBe(1);
+
+    const latestFlame = ctx.targetMonitor.getFlameGraph({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      sliceId: "latest",
+      mode: "normal",
+    });
+    expect(latestFlame.activeSliceId).toBe(page1.slices[0].id);
+    expect(latestFlame.topFunctions.some((f) => f.functionName.includes("Flush"))).toBe(true);
+
+    const slice2Id = page1.slices[1].id;
+    const slice2Flame = ctx.targetMonitor.getFlameGraph({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      sliceId: slice2Id,
+      mode: "normal",
+    });
+    expect(slice2Flame.activeSliceId).toBe(slice2Id);
+    expect(slice2Flame.topFunctions.some((f) => f.functionName.includes("HotLoop"))).toBe(true);
+
+    const reloadedCtx = createPerfInjectContext(undefined, sliceDir);
+    const reloadedSlices = reloadedCtx.targetMonitor.listTimeSlices({ hostId: "prod-order-01", sessionId: session.id });
+    expect(reloadedSlices.total).toBe(3);
   });
 });

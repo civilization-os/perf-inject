@@ -11,14 +11,14 @@ export interface PerfInjectContext {
   bridge: EbpfMessageBridge;
 }
 
-export function createPerfInjectContext(bundlesDir?: string): PerfInjectContext {
+export function createPerfInjectContext(bundlesDir?: string, slicesRootDir?: string): PerfInjectContext {
   const injector = new EbpfInjector(bundlesDir);
   const healthGuard = new HealthGuard();
   const saved = loadAppSettings();
   if (saved.healthPolicy) {
     healthGuard.updatePolicy(saved.healthPolicy);
   }
-  const targetMonitor = new TargetMonitor();
+  const targetMonitor = new TargetMonitor(slicesRootDir);
   const bridge = new EbpfMessageBridge(injector, healthGuard, targetMonitor);
   return { injector, healthGuard, targetMonitor, bridge };
 }

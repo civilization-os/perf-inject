@@ -28,7 +28,7 @@ async function probeDesktopRuntime(rt: DesktopRuntimeState): Promise<boolean> {
 
 function createDesktopProxyMcpServer(rt: DesktopRuntimeState): Server {
   const server = new Server(
-    { name: "perf-inject", version: "1.0.2" },
+    { name: "perf-inject", version: "1.0.3" },
     { capabilities: { tools: {}, resources: {} } }
   );
 

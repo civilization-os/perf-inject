@@ -765,6 +765,8 @@ export class EbpfInjector {
 
     const sessionId = `inj_${crypto.randomBytes(4).toString("hex")}`;
     const sampleRateHz = req.sampleRateHz ?? 19;
+    const reportIntervalSec = Math.max(1, Math.round(req.reportIntervalSec ?? 5));
+    const sliceDurationSec = Math.max(10, Math.round(req.sliceDurationSec ?? 300));
     const listenPort = req.listenPort ?? 7071;
     const remoteWorkDir = `/tmp/perf-inject/${sessionId}`;
 
@@ -788,6 +790,8 @@ export class EbpfInjector {
       tids: req.tids ?? [],
       targetProcesses,
       sampleRateHz,
+      reportIntervalSec,
+      sliceDurationSec,
       remoteWorkDir,
       listenPort,
       tunnelLocalPort: req.useSshTunnel !== false ? this.localBridgePort : undefined,
@@ -987,7 +991,7 @@ export class EbpfInjector {
     } else if (baseName.includes("alloy")) {
       startCmd = `BIN=$(find . -maxdepth 2 -type f -name 'alloy*' | head -n1); chmod +x "$BIN"; nohup "$BIN" run --server.http.listen-addr=127.0.0.1:${session.listenPort} . > agent.log 2>&1 & echo $!`;
     } else {
-      startCmd = `chmod +x ./perf-inject-agent; nohup ./perf-inject-agent --session-id=${session.id} --host-id=${hostId} --ingest-url=${ingestUrl} ${tokenArg} ${pidArg} --http-address=:${session.listenPort} --interval=5 > agent.log 2>&1 & echo $!`;
+      startCmd = `chmod +x ./perf-inject-agent; nohup ./perf-inject-agent --session-id=${session.id} --host-id=${hostId} --ingest-url=${ingestUrl} ${tokenArg} ${pidArg} --http-address=:${session.listenPort} --interval=${session.reportIntervalSec} > agent.log 2>&1 & echo $!`;
     }
 
     const rawLaunch = [`cd ${session.remoteWorkDir}`, extractCmd, startCmd].join(" && ");

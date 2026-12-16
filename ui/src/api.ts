@@ -140,6 +140,8 @@ export interface InjectionSession {
   tids: number[];
   targetProcesses?: SessionProcessLanguage[];
   sampleRateHz: number;
+  reportIntervalSec?: number;
+  sliceDurationSec?: number;
   listenPort: number;
   tunnelLocalPort?: number;
   status: "running" | "throttled" | "tripped" | "stopped";
@@ -248,12 +250,29 @@ export interface TopFunctionStat {
   totalPercent: number;
 }
 
+export interface TimeSliceSummary {
+  id: string;
+  hostId: string;
+  sessionId: string;
+  sliceIndex: number;
+  startTime: number;
+  endTime: number;
+  durationSec: number;
+  sampleCount: number;
+  cpuAvg: number;
+  cpuPeak: number;
+  memAvgMb: number;
+  hasSpike: boolean;
+  topFunction: string;
+}
+
 export interface SystemInfo {
   port: number;
   bridgeIngestUrl: string;
   wsUrl: string;
   bundlesDir: string;
   userBundlesDir: string;
+  slicesDir?: string;
   bundles: BundleInfo[];
   mcpEntry: string;
 }
@@ -363,16 +382,41 @@ export const api = {
       method: "POST",
       body: JSON.stringify(policy),
     }),
-  getMetrics: (hostId: string) =>
-    request<{ metrics: TargetMetricPoint[] }>(`/api/metrics?hostId=${encodeURIComponent(hostId)}&limit=180`),
+  getSlices: (params: { hostId?: string; sessionId?: string; page?: number; pageSize?: number }) => {
+    const q = new URLSearchParams();
+    if (params.hostId) q.set("hostId", params.hostId);
+    if (params.sessionId) q.set("sessionId", params.sessionId);
+    if (params.page) q.set("page", String(params.page));
+    if (params.pageSize) q.set("pageSize", String(params.pageSize));
+    return request<{ slices: TimeSliceSummary[]; total: number; page: number; pageSize: number; totalPages: number }>(
+      `/api/slices?${q.toString()}`
+    );
+  },
+  getMetrics: (params: { hostId: string; sessionId?: string; sliceId?: string; limit?: number }) => {
+    const q = new URLSearchParams({
+      hostId: params.hostId,
+      limit: String(params.limit ?? 180),
+    });
+    if (params.sessionId) q.set("sessionId", params.sessionId);
+    if (params.sliceId) q.set("sliceId", params.sliceId);
+    return request<{ metrics: TargetMetricPoint[] }>(`/api/metrics?${q.toString()}`);
+  },
   getSpikes: (hostId: string) =>
     request<{ spikes: SpikeWindow[] }>(`/api/spikes?hostId=${encodeURIComponent(hostId)}`),
   analyzeSpike: (spikeId: string) =>
     request<{ report: SpikeAnalysisReport }>(`/api/spikes/${encodeURIComponent(spikeId)}/analyze`),
-  getFlameGraph: (params: { hostId: string; spikeWindowId?: string; mode: "normal" | "diff" }) => {
+  getFlameGraph: (params: {
+    hostId: string;
+    sessionId?: string;
+    sliceId?: string;
+    spikeWindowId?: string;
+    mode: "normal" | "diff";
+  }) => {
     const q = new URLSearchParams({ hostId: params.hostId, mode: params.mode });
+    if (params.sessionId) q.set("sessionId", params.sessionId);
+    if (params.sliceId) q.set("sliceId", params.sliceId);
     if (params.spikeWindowId) q.set("spikeWindowId", params.spikeWindowId);
-    return request<{ tree: FlameNode; topFunctions: TopFunctionStat[]; sampleCount: number }>(
+    return request<{ tree: FlameNode; topFunctions: TopFunctionStat[]; sampleCount: number; activeSliceId?: string }>(
       `/api/flamegraph?${q.toString()}`
     );
   },

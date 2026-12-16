@@ -68,7 +68,10 @@ export class EbpfMessageBridge extends EventEmitter {
       }
     }
 
-    // 2. 再由目标监控器更新长程指标与 2~3 小时异常飙升切片
+    // 2. 再由目标监控器更新长程指标与本地时间分片
+    if (session?.sliceDurationSec) {
+      this.targetMonitor.configureSessionSlice(session.id, session.sliceDurationSec);
+    }
     const matchedLang =
       session?.targetProcesses?.find((p) => p.pid === payload.pid) ?? session?.targetProcesses?.[0];
     const { metric, openedSpike, closedSpike } = this.targetMonitor.record({
@@ -115,8 +118,11 @@ export class EbpfMessageBridge extends EventEmitter {
       containerName: "order-settlement-engine",
       pids: [10842],
       sampleRateHz: 19,
+      reportIntervalSec: 5,
+      sliceDurationSec: 3600,
       triggeredBy: `10h-演练脚本(${scenario})`,
     });
+    this.targetMonitor.configureSessionSlice(session.id, session.sliceDurationSec);
 
     const totalPoints = 60; // 以 60 个切片代表 10 小时（每点约 10 分钟）
     const endTs = Date.now();

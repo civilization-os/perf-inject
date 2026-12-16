@@ -49,7 +49,7 @@ export const PERF_TOOL_DEFINITIONS = [
   },
   {
     name: "perf_inject",
-    description: "以 AI 模式向目标主机/容器/线程热部署 eBPF 压缩包并启动低开销持续剖析，受健康度看护策略保护",
+    description: "以 AI 模式向目标主机/容器/线程热部署 eBPF 压缩包并启动低开销持续剖析；支持配置本地时间分片大小与上报间隔，数据仅落盘本地",
     inputSchema: {
       type: "object",
       properties: {
@@ -59,7 +59,9 @@ export const PERF_TOOL_DEFINITIONS = [
         pids: { type: "array", items: { type: "number" }, description: "可选，限定采集的 PID 列表" },
         tids: { type: "array", items: { type: "number" }, description: "可选，限定关注的线程 TID 列表" },
         sampleRateHz: { type: "number", description: "采样频率，推荐 19Hz（默认 19）" },
-        useSshTunnel: { type: "boolean", description: "是否通过 SSH 隧道回传数据（默认 true）" },
+        reportIntervalSec: { type: "number", description: "Agent 推送间隔秒数（默认 5 秒）" },
+        sliceDurationSec: { type: "number", description: "本地存储时间分片秒数（默认 300 秒 / 5 分钟，最小 10 秒）" },
+        useSshTunnel: { type: "boolean", description: "是否通过 SSH 反向隧道回传数据（默认 true）" },
       },
       required: ["hostId"],
     },
@@ -122,12 +124,27 @@ export const PERF_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "perf_list_time_slices",
+    description: "按页查询本地电脑存储的时间分片摘要（支持按主机或注入会话过滤，服务器零持久化占用）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "可选，主机 ID" },
+        sessionId: { type: "string", description: "可选，注入会话 ID" },
+        page: { type: "number", description: "页码（从 1 开始，第 1 页为最新分片）" },
+        pageSize: { type: "number", description: "每页分片数（默认 12）" },
+      },
+    },
+  },
+  {
     name: "perf_get_flamegraph_summary",
-    description: "获取剪枝后的 Top-N 热点函数与调用栈摘要，供 AI 定位性能瓶颈",
+    description: "按「注入会话 + 时间分片(sliceId 或 latest)」或异常窗口获取剪枝后的 Top-N 热点函数与调用栈摘要",
     inputSchema: {
       type: "object",
       properties: {
         hostId: { type: "string" },
+        sessionId: { type: "string", description: "可选，限定注入会话 ID" },
+        sliceId: { type: "string", description: "可选，指定时间分片 ID 或 'latest'" },
         pid: { type: "number" },
         spikeWindowId: { type: "string" },
         mode: { type: "string", enum: ["normal", "diff"] },
@@ -265,9 +282,12 @@ export async function executePerfTool(
           pids: Array.isArray(args.pids) ? args.pids.map(Number) : undefined,
           tids: Array.isArray(args.tids) ? args.tids.map(Number) : undefined,
           sampleRateHz: typeof args.sampleRateHz === "number" ? args.sampleRateHz : 19,
+          reportIntervalSec: typeof args.reportIntervalSec === "number" ? args.reportIntervalSec : 5,
+          sliceDurationSec: typeof args.sliceDurationSec === "number" ? args.sliceDurationSec : 300,
           useSshTunnel: typeof args.useSshTunnel === "boolean" ? args.useSshTunnel : true,
           triggeredBy: "AI-MCP",
         });
+        ctx.targetMonitor.configureSessionSlice(session.id, session.sliceDurationSec);
         ctx.bridge.emit("ingested", { session });
         return okJson(session);
       }
@@ -296,13 +316,23 @@ export async function executePerfTool(
         const spikeWindowId = requireStr(args.spikeWindowId, "spikeWindowId");
         return okJson(ctx.targetMonitor.analyzeSpikeWindow(spikeWindowId));
       }
+      case "perf_list_time_slices": {
+        const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
+        const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
+        const page = typeof args.page === "number" ? args.page : 1;
+        const pageSize = typeof args.pageSize === "number" ? args.pageSize : 12;
+        return okJson(ctx.targetMonitor.listTimeSlices({ hostId, sessionId, page, pageSize }));
+      }
       case "perf_get_flamegraph_summary": {
         const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
+        const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
+        const sliceId = typeof args.sliceId === "string" ? args.sliceId : undefined;
         const pid = typeof args.pid === "number" ? args.pid : undefined;
         const spikeWindowId = typeof args.spikeWindowId === "string" ? args.spikeWindowId : undefined;
         const mode = args.mode === "diff" ? "diff" : "normal";
-        const res = ctx.targetMonitor.getFlameGraph({ hostId, pid, spikeWindowId, mode });
+        const res = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, pid, spikeWindowId, mode });
         return okJson({
+          activeSliceId: res.activeSliceId,
           sampleCount: res.sampleCount,
           topFunctions: res.topFunctions,
         });
@@ -357,7 +387,7 @@ export async function executePerfTool(
 
 export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () => string): Server {
   const server = new Server(
-    { name: "perf-inject", version: "1.0.2" },
+    { name: "perf-inject", version: "1.0.3" },
     { capabilities: { tools: {}, resources: {} } }
   );
 

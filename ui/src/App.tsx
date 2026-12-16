@@ -4,7 +4,9 @@ import {
   AlertTriangle,
   Box,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
+  Clock,
   Cpu,
   Layers,
   Play,
@@ -46,6 +48,7 @@ import {
   type SpikeWindow,
   type SystemInfo,
   type TargetMetricPoint,
+  type TimeSliceSummary,
   type TopFunctionStat,
 } from "./api";
 import { FlameGraph } from "./components/FlameGraph";
@@ -84,7 +87,20 @@ export default function App() {
   const [spikeReport, setSpikeReport] = useState<SpikeAnalysisReport | null>(null);
   const [flameTree, setFlameTree] = useState<FlameNode | null>(null);
   const [topFunctions, setTopFunctions] = useState<TopFunctionStat[]>([]);
+  const [activeFlameSliceId, setActiveFlameSliceId] = useState<string | undefined>(undefined);
   const [flameMode, setFlameMode] = useState<"normal" | "diff">("diff");
+  const [reportIntervalSec, setReportIntervalSec] = useState<number>(5);
+  const [sliceDurationSec, setSliceDurationSec] = useState<number>(300);
+  const [selectedSessionFilter, setSelectedSessionFilter] = useState<string>("");
+  const [selectedSliceId, setSelectedSliceId] = useState<string>("latest");
+  const [slicePage, setSlicePage] = useState<number>(1);
+  const [sliceData, setSliceData] = useState<{
+    slices: TimeSliceSummary[];
+    total: number;
+    page: number;
+    totalPages: number;
+  }>({ slices: [], total: 0, page: 1, totalPages: 1 });
+  const [dataVersion, setDataVersion] = useState<number>(0);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [desktopState, setDesktopState] = useState<DesktopBridgeState | null>(null);
@@ -124,12 +140,11 @@ export default function App() {
       setSelectedHostId(validHostId);
     }
 
-    const [cRes, sRes, rRes, hgRes, mRes, spRes, sysRes, logRes] = await Promise.all([
+    const [cRes, sRes, rRes, hgRes, spRes, sysRes, logRes] = await Promise.all([
       validHostId ? api.getContainers(validHostId) : Promise.resolve({ containers: [] }),
       api.getSessions(),
       api.getAutoRules(),
       api.getHealthGuard(),
-      validHostId ? api.getMetrics(validHostId) : Promise.resolve({ metrics: [] }),
       validHostId ? api.getSpikes(validHostId) : Promise.resolve({ spikes: [] }),
       api.getSystemInfo(),
       api.getOpLogs(validHostId || undefined),
@@ -144,14 +159,13 @@ export default function App() {
     setAutoRules(rRes.rules);
     setPolicy(hgRes.policy);
     setHealthSnapshots(hgRes.snapshots);
-    setMetrics(mRes.metrics);
     setSpikes(spRes.spikes);
     setSystemInfo(sysRes);
     setOpLogs(logRes.logs);
-    setSelectedSpikeId((prev) => {
-      if (prev && spRes.spikes.some((s) => s.id === prev)) return prev;
-      return spRes.spikes[0]?.id;
-    });
+    setSelectedSpikeId((prev) =>
+      prev && spRes.spikes.some((s) => s.id === prev) ? prev : undefined
+    );
+    setDataVersion((v) => v + 1);
   }, []);
 
   useEffect(() => {
@@ -159,37 +173,83 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    setSelectedSessionFilter("");
+    setSelectedSliceId("latest");
+    setSlicePage(1);
+    setSelectedSpikeId(undefined);
     void refreshHostData(selectedHostId);
   }, [selectedHostId, refreshHostData]);
 
   useEffect(() => {
-    const loadSpikeDetails = async () => {
-      if (!selectedHostId || metrics.length === 0) {
+    let cancelled = false;
+    const loadTimeSlicedViews = async () => {
+      if (!selectedHostId) {
+        setSliceData({ slices: [], total: 0, page: 1, totalPages: 1 });
+        setMetrics([]);
         setFlameTree(null);
         setTopFunctions([]);
+        setActiveFlameSliceId(undefined);
         setSpikeReport(null);
         return;
       }
+
       try {
-        const fg = await api.getFlameGraph({
-          hostId: selectedHostId,
-          spikeWindowId: selectedSpikeId,
-          mode: selectedSpikeId ? flameMode : "normal",
+        const [slRes, mRes, fgRes] = await Promise.all([
+          api.getSlices({
+            hostId: selectedHostId,
+            sessionId: selectedSessionFilter || undefined,
+            page: slicePage,
+            pageSize: 8,
+          }),
+          api.getMetrics({
+            hostId: selectedHostId,
+            sessionId: selectedSessionFilter || undefined,
+            sliceId: selectedSliceId,
+            limit: 180,
+          }),
+          api.getFlameGraph({
+            hostId: selectedHostId,
+            sessionId: selectedSessionFilter || undefined,
+            sliceId: selectedSliceId,
+            spikeWindowId: selectedSpikeId,
+            mode: selectedSpikeId ? flameMode : "normal",
+          }),
+        ]);
+        if (cancelled) return;
+        setSliceData({
+          slices: slRes.slices,
+          total: slRes.total,
+          page: slRes.page,
+          totalPages: slRes.totalPages,
         });
-        setFlameTree(fg.tree);
-        setTopFunctions(fg.topFunctions);
+        setMetrics(mRes.metrics);
+        setFlameTree(fgRes.tree);
+        setTopFunctions(fgRes.topFunctions);
+        setActiveFlameSliceId(fgRes.activeSliceId);
+
         if (selectedSpikeId) {
           const rep = await api.analyzeSpike(selectedSpikeId);
-          setSpikeReport(rep.report);
+          if (!cancelled) setSpikeReport(rep.report);
         } else {
           setSpikeReport(null);
         }
       } catch {
-        setSpikeReport(null);
+        if (!cancelled) setSpikeReport(null);
       }
     };
-    void loadSpikeDetails();
-  }, [selectedHostId, selectedSpikeId, flameMode, metrics.length]);
+    void loadTimeSlicedViews();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    selectedHostId,
+    selectedSessionFilter,
+    selectedSliceId,
+    slicePage,
+    selectedSpikeId,
+    flameMode,
+    dataVersion,
+  ]);
 
   useEffect(() => {
     const proto = window.location.protocol === "https:" ? "wss" : "ws";
@@ -227,9 +287,10 @@ export default function App() {
   const latestHealth = activeHost
     ? healthSnapshots.find((h) => h.hostId === activeHost.id) ?? null
     : null;
-  const activeSessionsForHost = activeHost
-    ? sessions.filter((s) => s.hostId === activeHost.id && s.status !== "stopped")
+  const sessionsForHost = activeHost
+    ? sessions.filter((s) => s.hostId === activeHost.id)
     : [];
+  const activeSessionsForHost = sessionsForHost.filter((s) => s.status !== "stopped");
 
   const chartData = useMemo(
     () =>
@@ -266,9 +327,13 @@ export default function App() {
   const handleSimulate = async (scenario: "code_anomaly" | "business_scaling") => {
     const targetHostId = selectedHostId || "prod-order-01";
     await runAction("正在生成 10h 离线演练样本...", async () => {
-      await api.simulate10h(targetHostId, scenario);
+      const sim = await api.simulate10h(targetHostId, scenario);
       setSelectedHostId(targetHostId);
+      setSelectedSessionFilter(sim.sessionId);
+      setSelectedSliceId("latest");
+      setSlicePage(1);
       await refreshHostData(targetHostId);
+      setSelectedSpikeId(sim.spikes[0]?.id);
     });
   };
 
@@ -276,6 +341,9 @@ export default function App() {
     await runAction("正在清空全部演练与缓存数据...", async () => {
       await api.clearDemo();
       setSelectedSpikeId(undefined);
+      setSelectedSessionFilter("");
+      setSelectedSliceId("latest");
+      setSlicePage(1);
       setSpikeReport(null);
       setFlameTree(null);
       setTopFunctions([]);
@@ -301,7 +369,7 @@ export default function App() {
   const handleManualInject = async (container: ContainerNode, pid?: number, tids?: number[]) => {
     if (!activeHost) return;
     await runAction(`正在向 ${container.name} 上传并注入 Agent...`, async () => {
-      await api.startInject({
+      const res = await api.startInject({
         hostId: activeHost.id,
         mode: "manual",
         containerId: container.id,
@@ -309,9 +377,14 @@ export default function App() {
         pids: pid ? [pid] : container.processes.map((p) => p.pid),
         tids: tids ?? [],
         sampleRateHz: 19,
+        reportIntervalSec: Math.max(1, Math.min(300, reportIntervalSec || 5)),
+        sliceDurationSec: Math.max(10, Math.min(3600, sliceDurationSec || 300)),
         useSshTunnel: true,
         triggeredBy: "桌面端手动注入",
       });
+      setSelectedSessionFilter(res.session.id);
+      setSelectedSliceId("latest");
+      setSlicePage(1);
       await refreshHostData(activeHost.id);
     });
   };
@@ -626,7 +699,7 @@ export default function App() {
               <button className="btn" onClick={() => void handlePreflight()}>
                 <ShieldCheck size={13.5} color="var(--primary)" /> 内核预检
               </button>
-              {(metrics.length > 0 || hosts.some((h) => h.authType === "simulated")) && (
+              {(metrics.length > 0 || sliceData.total > 0 || hosts.some((h) => h.authType === "simulated")) && (
                 <button className="btn btn-danger" onClick={() => void handleClearDemo()}>
                   <Trash2 size={13} /> 清空数据
                 </button>
@@ -643,9 +716,9 @@ export default function App() {
               <div>
                 <div className="monitor-kicker">eBPF CONTINUOUS PROFILER · LONG-HORIZON ANOMALY ENGINE</div>
                 <h2>{activeHost ? activeHost.name : "等待接入目标 Linux 主机"}</h2>
-                <p>
+                <p title={systemInfo?.slicesDir ? `本机时间分片目录：${systemInfo.slicesDir}` : undefined}>
                   {activeHost
-                    ? `${activeHost.username}@${activeHost.host}:${activeHost.port} · 活跃注入会话 ${activeSessionsForHost.length} 个 · 已收录切片 ${metrics.length} 条`
+                    ? `${activeHost.username}@${activeHost.host}:${activeHost.port} · 活跃注入会话 ${activeSessionsForHost.length} 个 · 本机分片 ${sliceData.total} 片（服务器零落盘）`
                     : `已内置 ${systemInfo?.bundles.length ?? 0} 个 Linux Agent 离线包，添加主机后即可热部署采集`}
                 </p>
               </div>
@@ -671,7 +744,7 @@ export default function App() {
             </section>
 
             {/* 空状态引导或监控/容器视图 */}
-            {view === "monitor" && (!activeHost || metrics.length === 0) && (
+            {view === "monitor" && (!activeHost || (metrics.length === 0 && sliceData.total === 0)) && (
               <section className="card" style={{ padding: 24 }}>
                 <div style={{ maxWidth: 680 }}>
                   <div className="monitor-kicker">快速开始实机验证</div>
@@ -702,7 +775,7 @@ export default function App() {
               </section>
             )}
 
-            {view === "monitor" && activeHost && metrics.length > 0 && (
+            {view === "monitor" && activeHost && (metrics.length > 0 || sliceData.total > 0) && (
               <>
                 <div className="grid-2">
                   <section className="card">
@@ -772,7 +845,10 @@ export default function App() {
                         <button
                           key={sp.id}
                           className={`spike-chip ${selectedSpikeId === sp.id ? "active" : ""}`}
-                          onClick={() => setSelectedSpikeId(sp.id)}
+                          onClick={() => {
+                            setSelectedSpikeId(sp.id);
+                            setSelectedSliceId("latest");
+                          }}
                         >
                           <AlertTriangle size={13} color={sp.verdict === "business_scaling" ? "var(--green)" : "var(--danger)"} />
                           <span className="mono">{formatTime(sp.startTime)}~{sp.endTime ? formatTime(sp.endTime) : "进行中"}</span>
@@ -780,6 +856,62 @@ export default function App() {
                         </button>
                       ))}
                     </div>
+
+                    {sliceData.total > 0 && (
+                      <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap", marginBottom: 8 }}>
+                          <span style={{ display: "inline-flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--muted)" }}>
+                            <Clock size={12.5} color="var(--primary)" />
+                            <span>本机时间分片历史（第 {sliceData.page}/{sliceData.totalPages} 页 · 共 {sliceData.total} 片）</span>
+                          </span>
+                          <div style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                            <button
+                              className="btn"
+                              style={{ padding: "2px 8px" }}
+                              disabled={slicePage <= 1}
+                              onClick={() => setSlicePage((p) => Math.max(1, p - 1))}
+                            >
+                              <ChevronLeft size={12} /> 上一页
+                            </button>
+                            <button
+                              className="btn"
+                              style={{ padding: "2px 8px" }}
+                              disabled={slicePage >= sliceData.totalPages}
+                              onClick={() => setSlicePage((p) => Math.min(sliceData.totalPages, p + 1))}
+                            >
+                              下一页 <ChevronRight size={12} />
+                            </button>
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
+                          <button
+                            className={`spike-chip ${selectedSliceId === "latest" && !selectedSpikeId ? "active" : ""}`}
+                            onClick={() => {
+                              setSelectedSliceId("latest");
+                              setSelectedSpikeId(undefined);
+                            }}
+                          >
+                            <Activity size={12.5} color="var(--primary)" />
+                            <strong>最新实时 (latest)</strong>
+                          </button>
+                          {sliceData.slices.map((sl) => (
+                            <button
+                              key={sl.id}
+                              className={`spike-chip ${selectedSliceId === sl.id && !selectedSpikeId ? "active" : ""}`}
+                              onClick={() => {
+                                setSelectedSliceId(sl.id);
+                                setSelectedSpikeId(undefined);
+                              }}
+                              title={`会话 ${sl.sessionId} · 热点 ${sl.topFunction}`}
+                            >
+                              <span className="dot" style={{ background: sl.hasSpike ? "var(--danger)" : "var(--green)" }} />
+                              <span className="mono">#{sl.sliceIndex} {formatTime(sl.startTime)}~{formatTime(sl.endTime)}</span>
+                              <span className="mono" style={{ color: "var(--muted)" }}>Peak {sl.cpuPeak}% · {sl.sampleCount}样</span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    )}
                   </section>
 
                   <section className="card">
@@ -838,15 +970,62 @@ export default function App() {
                 </div>
 
                 <section className="card">
-                  <div className="card-title">
-                    <span>调用栈火焰图</span>
-                    <div className="segmented">
-                      <button className={`seg-btn ${flameMode === "diff" ? "active" : ""}`} onClick={() => setFlameMode("diff")}>
-                        Diff 对比视图
-                      </button>
-                      <button className={`seg-btn ${flameMode === "normal" ? "active" : ""}`} onClick={() => setFlameMode("normal")}>
-                        标准火焰图
-                      </button>
+                  <div className="card-title" style={{ flexWrap: "wrap", gap: 8 }}>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 8 }}>
+                      <span>调用栈火焰图</span>
+                      {selectedSpikeId ? (
+                        <span className="pill red mono">异常窗口 · {selectedSpikeId}</span>
+                      ) : activeFlameSliceId ? (
+                        <span className="pill blue mono">{activeFlameSliceId}</span>
+                      ) : null}
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                      <select
+                        className="input"
+                        style={{ width: "auto", minWidth: 150, padding: "4px 8px", fontSize: 12 }}
+                        value={selectedSessionFilter}
+                        onChange={(e) => {
+                          setSelectedSessionFilter(e.target.value);
+                          setSelectedSliceId("latest");
+                          setSelectedSpikeId(undefined);
+                          setSlicePage(1);
+                        }}
+                        title="按注入会话筛选"
+                      >
+                        <option value="">全部注入会话</option>
+                        {sessionsForHost.map((s) => (
+                          <option key={s.id} value={s.id}>
+                            {s.id} · {s.containerName || s.targetProcesses?.[0]?.comm || "host"}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        className="input"
+                        style={{ width: "auto", minWidth: 210, padding: "4px 8px", fontSize: 12 }}
+                        value={selectedSliceId}
+                        onChange={(e) => {
+                          setSelectedSliceId(e.target.value);
+                          setSelectedSpikeId(undefined);
+                        }}
+                        title="按时间分片查看火焰图"
+                      >
+                        <option value="latest">最新时间分片 (latest)</option>
+                        {sliceData.slices.map((sl) => (
+                          <option key={sl.id} value={sl.id}>
+                            分片 #{sl.sliceIndex} · {formatTime(sl.startTime)}~{formatTime(sl.endTime)} ({sl.sampleCount}样)
+                          </option>
+                        ))}
+                      </select>
+
+                      <div className="segmented">
+                        <button className={`seg-btn ${flameMode === "diff" ? "active" : ""}`} onClick={() => setFlameMode("diff")}>
+                          Diff 对比视图
+                        </button>
+                        <button className={`seg-btn ${flameMode === "normal" ? "active" : ""}`} onClick={() => setFlameMode("normal")}>
+                          标准火焰图
+                        </button>
+                      </div>
                     </div>
                   </div>
                   <FlameGraph tree={flameTree} mode={flameMode} />
@@ -899,11 +1078,41 @@ export default function App() {
 
                 <div className="grid-2">
                   <section className="card">
-                    <div className="card-title">
+                    <div className="card-title" style={{ flexWrap: "wrap", gap: 8 }}>
                       <span>容器两级探测（1级容器 → 2级进程与线程）</span>
-                      <button className="btn" onClick={() => void refreshHostData(selectedHostId)} disabled={!activeHost}>
-                        <RefreshCw size={12} /> 扫描目标主机
-                      </button>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--muted)" }}>
+                          <span>上报间隔(s)</span>
+                          <input
+                            className="input mono"
+                            type="number"
+                            min={1}
+                            max={300}
+                            value={reportIntervalSec}
+                            onChange={(e) => setReportIntervalSec(Math.max(1, Number(e.target.value) || 5))}
+                            style={{ width: 58, padding: "3px 6px", fontSize: 12 }}
+                          />
+                        </label>
+                        <label style={{ display: "inline-flex", alignItems: "center", gap: 4, fontSize: 11.5, color: "var(--muted)" }} title="数据按时间分片保存在本机磁盘，服务器不落盘">
+                          <span>分片时长(s)</span>
+                          <select
+                            className="input mono"
+                            value={sliceDurationSec}
+                            onChange={(e) => setSliceDurationSec(Number(e.target.value))}
+                            style={{ width: 92, padding: "3px 6px", fontSize: 12 }}
+                          >
+                            <option value={60}>60s (1分)</option>
+                            <option value={300}>300s (5分)</option>
+                            <option value={600}>600s (10分)</option>
+                            <option value={900}>900s (15分)</option>
+                            <option value={1800}>1800s (30分)</option>
+                            <option value={3600}>3600s (1时)</option>
+                          </select>
+                        </label>
+                        <button className="btn" onClick={() => void refreshHostData(selectedHostId)} disabled={!activeHost}>
+                          <RefreshCw size={12} /> 扫描目标主机
+                        </button>
+                      </div>
                     </div>
 
                     {!activeHost ? (
@@ -1038,6 +1247,9 @@ export default function App() {
                               <tr key={s.id}>
                                 <td>
                                   <div className="mono">{s.id}</div>
+                                  <div className="mono" style={{ fontSize: 10.5, color: "var(--muted)", marginTop: 2 }}>
+                                    上报 {s.reportIntervalSec ?? 5}s · 分片 {s.sliceDurationSec ?? 300}s
+                                  </div>
                                   {s.targetProcesses && s.targetProcesses.length > 0 ? (
                                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3 }}>
                                       {s.targetProcesses.slice(0, 2).map((tp) => (
@@ -1060,6 +1272,19 @@ export default function App() {
                                 <td><span className={`pill ${s.status === "running" ? "green" : s.status === "stopped" ? "blue" : "amber"}`}>{s.status}</span></td>
                                 <td>
                                   <div style={{ display: "flex", gap: 6 }}>
+                                    <button
+                                      className="btn"
+                                      style={{ padding: "2px 8px" }}
+                                      onClick={() => {
+                                        setSelectedSessionFilter(s.id);
+                                        setSelectedSliceId("latest");
+                                        setSelectedSpikeId(undefined);
+                                        setSlicePage(1);
+                                        setView("monitor");
+                                      }}
+                                    >
+                                      火焰图
+                                    </button>
                                     <button
                                       className="btn"
                                       style={{ padding: "2px 8px" }}

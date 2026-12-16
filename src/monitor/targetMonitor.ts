@@ -1,10 +1,13 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
 import type {
   FlameNode,
   FoldedStackEntry,
   SpikeAnalysisReport,
   SpikeWindow,
   TargetMetricPoint,
+  TimeSliceSummary,
   TopFunctionStat,
 } from "../types.js";
 import {
@@ -13,28 +16,98 @@ import {
   computeTopFunctions,
   mergeFoldedStacks,
 } from "../profiler/pprofParser.js";
+import { getDataDir } from "../settingsStore.js";
 
-interface SampleSlice {
-  timestamp: number;
-  hostId: string;
-  sessionId: string;
-  pid: number;
-  isSpike: boolean;
-  spikeWindowId?: string;
+interface PersistedSliceFile {
+  summary: TimeSliceSummary;
+  metrics: TargetMetricPoint[];
   stacks: FoldedStackEntry[];
 }
 
 /**
- * 监控模块 Part 2：目标程序健康与长程异常窗口监控。
- * - 为 10 小时级长任务保留低开销指标时间线
- * - 自动识别 2~3 小时局部资源飙升并切片成 SpikeWindow
- * - 对比基线与飙升期调用栈，辅助 AI 判断“代码热点畸变”或“业务正常放大”
+ * 监控模块 Part 2：目标程序长程健康监控 + 本地时间分片磁盘存储。
+ * - 所有采集数据仅落盘在本地电脑 (~/.perf-inject/slices/)，不在目标服务器留存数据
+ * - 支持按注入会话自定义的 sliceDurationSec 切分时间片并按页查询
+ * - 支持按「注入会话 + 指定时间分片 / latest」渲染火焰图与 Diff 对比
  */
 export class TargetMonitor {
   private metrics: TargetMetricPoint[] = [];
-  private slices: SampleSlice[] = [];
   private spikeWindows = new Map<string, SpikeWindow>();
   private activeSpikeByKey = new Map<string, string>();
+  private slicesById = new Map<string, PersistedSliceFile>();
+  private sliceOrder: string[] = [];
+  private sessionSliceDurationSec = new Map<string, number>();
+  private readonly slicesRootDir: string;
+
+  constructor(slicesRootDir?: string) {
+    this.slicesRootDir = slicesRootDir ?? path.join(getDataDir(), "slices");
+    this.loadExistingSlicesFromDisk();
+  }
+
+  public configureSessionSlice(sessionId: string, sliceDurationSec: number) {
+    if (Number.isFinite(sliceDurationSec) && sliceDurationSec >= 10) {
+      this.sessionSliceDurationSec.set(sessionId, Math.round(sliceDurationSec));
+    }
+  }
+
+  private getSliceDurationSec(sessionId: string): number {
+    return this.sessionSliceDurationSec.get(sessionId) ?? 300;
+  }
+
+  private getSliceFilePath(hostId: string, sessionId: string, sliceId: string): string {
+    const safeHost = hostId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const safeSess = sessionId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    return path.join(this.slicesRootDir, safeHost, safeSess, `${sliceId}.json`);
+  }
+
+  private loadExistingSlicesFromDisk() {
+    if (!fs.existsSync(this.slicesRootDir)) return;
+    try {
+      const hostDirs = fs.readdirSync(this.slicesRootDir);
+      for (const hDir of hostDirs) {
+        const hPath = path.join(this.slicesRootDir, hDir);
+        if (!fs.statSync(hPath).isDirectory()) continue;
+        for (const sDir of fs.readdirSync(hPath)) {
+          const sPath = path.join(hPath, sDir);
+          if (!fs.statSync(sPath).isDirectory()) continue;
+          for (const file of fs.readdirSync(sPath)) {
+            if (!file.endsWith(".json")) continue;
+            try {
+              const raw = JSON.parse(fs.readFileSync(path.join(sPath, file), "utf-8")) as PersistedSliceFile;
+              if (raw?.summary?.id) {
+                this.slicesById.set(raw.summary.id, raw);
+                this.sliceOrder.push(raw.summary.id);
+                this.metrics.push(...(raw.metrics ?? []));
+              }
+            } catch {
+              // ignore corrupted slice file
+            }
+          }
+        }
+      }
+      this.sliceOrder.sort((a, b) => {
+        const sa = this.slicesById.get(a)?.summary.startTime ?? 0;
+        const sb = this.slicesById.get(b)?.summary.startTime ?? 0;
+        return sa - sb;
+      });
+      this.metrics.sort((a, b) => a.timestamp - b.timestamp);
+      if (this.metrics.length > 5000) {
+        this.metrics = this.metrics.slice(-5000);
+      }
+    } catch {
+      // ignore initial disk scan issues
+    }
+  }
+
+  private persistSliceToDisk(slice: PersistedSliceFile) {
+    try {
+      const filePath = this.getSliceFilePath(slice.summary.hostId, slice.summary.sessionId, slice.summary.id);
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      fs.writeFileSync(filePath, JSON.stringify(slice), "utf-8");
+    } catch {
+      // ignore disk errors so monitoring never stops
+    }
+  }
 
   public record(input: {
     timestamp: number;
@@ -48,11 +121,10 @@ export class TargetMonitor {
     memMb: number;
     activeThreads: number;
     stacks: FoldedStackEntry[];
-  }): { metric: TargetMetricPoint; openedSpike?: SpikeWindow; closedSpike?: SpikeWindow } {
+  }): { metric: TargetMetricPoint; openedSpike?: SpikeWindow; closedSpike?: SpikeWindow; slice: TimeSliceSummary } {
     const key = `${input.hostId}:${input.pid}`;
     const baselineCpu = this.computeRollingBaselineCpu(key, input.timestamp);
 
-    // 判定是否处于飙升状态：相对基线放大 >= 1.75 倍且绝对 CPU >= 55%，或 CPU >= 80%
     const isSpike =
       (baselineCpu > 0 && input.cpuPercent >= baselineCpu * 1.75 && input.cpuPercent >= 55) ||
       input.cpuPercent >= 80;
@@ -118,24 +190,66 @@ export class TargetMonitor {
       this.metrics.shift();
     }
 
-    if (input.stacks.length > 0) {
-      this.slices.push({
-        timestamp: input.timestamp,
-        hostId: input.hostId,
-        sessionId: input.sessionId,
-        pid: input.pid,
-        isSpike,
-        spikeWindowId: activeWindowId,
-        stacks: input.stacks,
-      });
-      if (this.slices.length > 2500) {
-        // 优先裁剪非飙升期的老旧切片，保留异常飙升现场
-        const dropIdx = this.slices.findIndex((s) => !s.isSpike);
-        this.slices.splice(dropIdx >= 0 ? dropIdx : 0, 1);
-      }
+    // 写入本地时间分片
+    const durationSec = this.getSliceDurationSec(input.sessionId);
+    const bucketMs = durationSec * 1000;
+    const bucketStart = Math.floor(input.timestamp / bucketMs) * bucketMs;
+    const bucketEnd = bucketStart + bucketMs;
+    const sliceId = `slc_${input.sessionId}_${bucketStart}`;
+
+    let sliceObj = this.slicesById.get(sliceId);
+    if (!sliceObj) {
+      const existingForSession = this.sliceOrder.filter(
+        (id) => this.slicesById.get(id)?.summary.sessionId === input.sessionId
+      ).length;
+      sliceObj = {
+        summary: {
+          id: sliceId,
+          hostId: input.hostId,
+          sessionId: input.sessionId,
+          sliceIndex: existingForSession + 1,
+          startTime: bucketStart,
+          endTime: bucketEnd,
+          durationSec,
+          sampleCount: 0,
+          cpuAvg: 0,
+          cpuPeak: 0,
+          memAvgMb: 0,
+          hasSpike: false,
+          topFunction: metric.topFunction,
+        },
+        metrics: [],
+        stacks: [],
+      };
+      this.slicesById.set(sliceId, sliceObj);
+      this.sliceOrder.push(sliceId);
     }
 
-    return { metric, openedSpike, closedSpike };
+    sliceObj.metrics.push(metric);
+    if (input.stacks.length > 0) {
+      sliceObj.stacks = mergeFoldedStacks([sliceObj.stacks, input.stacks]);
+    }
+    const cnt = sliceObj.metrics.length;
+    sliceObj.summary.sampleCount = cnt;
+    sliceObj.summary.cpuAvg = Number(
+      (sliceObj.metrics.reduce((s, m) => s + m.cpuPercent, 0) / cnt).toFixed(1)
+    );
+    sliceObj.summary.cpuPeak = Number(
+      Math.max(...sliceObj.metrics.map((m) => m.cpuPercent)).toFixed(1)
+    );
+    sliceObj.summary.memAvgMb = Number(
+      (sliceObj.metrics.reduce((s, m) => s + m.memMb, 0) / cnt).toFixed(1)
+    );
+    sliceObj.summary.hasSpike = sliceObj.summary.hasSpike || isSpike;
+    const sliceTop = computeTopFunctions(sliceObj.stacks, 1);
+    if (sliceTop[0]) {
+      sliceObj.summary.topFunction = sliceTop[0].functionName;
+    }
+
+    // 真实会话或未批量演练时即时落盘；高频演练循环外也持久化
+    this.persistSliceToDisk(sliceObj);
+
+    return { metric, openedSpike, closedSpike, slice: sliceObj.summary };
   }
 
   private computeRollingBaselineCpu(key: string, nowTs: number): number {
@@ -161,15 +275,62 @@ export class TargetMonitor {
       win.skewScore = report.skewScore;
       win.summary = report.diagnosis[0];
     } catch {
-      // 样本不足时跳过预计算
+      // ignore
     }
   }
 
-  public getMetrics(filter?: { hostId?: string; pid?: number; limit?: number }): TargetMetricPoint[] {
+  public listTimeSlices(filter?: {
+    hostId?: string;
+    sessionId?: string;
+    page?: number;
+    pageSize?: number;
+  }): {
+    slices: TimeSliceSummary[];
+    total: number;
+    page: number;
+    pageSize: number;
+    totalPages: number;
+  } {
+    let matched = this.sliceOrder
+      .map((id) => this.slicesById.get(id)?.summary)
+      .filter((s): s is TimeSliceSummary => Boolean(s));
+
+    if (filter?.hostId) matched = matched.filter((s) => s.hostId === filter.hostId);
+    if (filter?.sessionId) matched = matched.filter((s) => s.sessionId === filter.sessionId);
+
+    // 按时间从新到旧排序（第 1 页即最新）
+    matched.sort((a, b) => b.startTime - a.startTime);
+
+    const total = matched.length;
+    const pageSize = Math.max(1, Math.min(100, filter?.pageSize ?? 24));
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.max(1, Math.min(totalPages, filter?.page ?? 1));
+    const start = (page - 1) * pageSize;
+    return {
+      slices: matched.slice(start, start + pageSize),
+      total,
+      page,
+      pageSize,
+      totalPages,
+    };
+  }
+
+  public getMetrics(filter?: {
+    hostId?: string;
+    sessionId?: string;
+    sliceId?: string;
+    pid?: number;
+    limit?: number;
+  }): TargetMetricPoint[] {
+    if (filter?.sliceId && filter.sliceId !== "latest") {
+      const slice = this.slicesById.get(filter.sliceId);
+      return slice ? [...slice.metrics] : [];
+    }
     let list = this.metrics;
     if (filter?.hostId) list = list.filter((m) => m.hostId === filter.hostId);
+    if (filter?.sessionId) list = list.filter((m) => m.sessionId === filter.sessionId);
     if (filter?.pid !== undefined) list = list.filter((m) => m.pid === filter.pid);
-    const limit = filter?.limit ?? 300;
+    const limit = filter?.limit ?? 180;
     return list.slice(-limit);
   }
 
@@ -196,6 +357,8 @@ export class TargetMonitor {
 
   public getFlameGraph(params: {
     hostId?: string;
+    sessionId?: string;
+    sliceId?: string;
     pid?: number;
     spikeWindowId?: string;
     mode?: "normal" | "diff";
@@ -203,64 +366,119 @@ export class TargetMonitor {
     tree: FlameNode;
     topFunctions: TopFunctionStat[];
     sampleCount: number;
+    activeSliceId?: string;
   } {
-    let targetSlices = this.slices;
-    if (params.hostId) targetSlices = targetSlices.filter((s) => s.hostId === params.hostId);
-    if (params.pid !== undefined) targetSlices = targetSlices.filter((s) => s.pid === params.pid);
+    let allSlices = this.sliceOrder
+      .map((id) => this.slicesById.get(id))
+      .filter((s): s is PersistedSliceFile => Boolean(s));
+
+    if (params.hostId) allSlices = allSlices.filter((s) => s.summary.hostId === params.hostId);
+    if (params.sessionId) allSlices = allSlices.filter((s) => s.summary.sessionId === params.sessionId);
+    if (params.pid !== undefined) {
+      allSlices = allSlices.filter((s) => s.metrics.some((m) => m.pid === params.pid));
+    }
 
     if (params.spikeWindowId) {
-      const spikeSlices = targetSlices.filter((s) => s.spikeWindowId === params.spikeWindowId);
-      const mergedSpike = mergeFoldedStacks(spikeSlices.map((s) => s.stacks));
+      const win = this.spikeWindows.get(params.spikeWindowId);
+      const spikeStacks = mergeFoldedStacks(
+        allSlices
+          .filter((s) => s.metrics.some((m) => m.spikeWindowId === params.spikeWindowId))
+          .map((s) => s.stacks)
+      );
 
       if (params.mode === "diff") {
-        const win = this.spikeWindows.get(params.spikeWindowId);
-        const baselineSlices = this.slices.filter(
-          (s) =>
-            !s.isSpike &&
-            (!win || (s.hostId === win.hostId && s.pid === win.pid))
+        const baselineStacks = mergeFoldedStacks(
+          allSlices
+            .filter(
+              (s) =>
+                !s.summary.hasSpike &&
+                (!win || s.summary.hostId === win.hostId)
+            )
+            .map((s) => s.stacks)
         );
-        const mergedBase = mergeFoldedStacks(baselineSlices.map((s) => s.stacks));
-        const { diffs } = compareProfiles(mergedBase, mergedSpike, 200);
+        const { diffs } = compareProfiles(
+          baselineStacks.length > 0 ? baselineStacks : spikeStacks,
+          spikeStacks,
+          200
+        );
         const diffMap = new Map(diffs.map((d) => [d.functionName, d.deltaPercent]));
         return {
-          tree: buildFlameGraphTree(mergedSpike, "spike-diff-root", diffMap),
-          topFunctions: computeTopFunctions(mergedSpike, 15),
-          sampleCount: mergedSpike.reduce((a, b) => a + b.value, 0),
+          tree: buildFlameGraphTree(spikeStacks, "spike-diff-root", diffMap),
+          topFunctions: computeTopFunctions(spikeStacks, 15),
+          sampleCount: spikeStacks.reduce((a, b) => a + b.value, 0),
         };
       }
 
       return {
-        tree: buildFlameGraphTree(mergedSpike, "spike-root"),
-        topFunctions: computeTopFunctions(mergedSpike, 15),
-        sampleCount: mergedSpike.reduce((a, b) => a + b.value, 0),
+        tree: buildFlameGraphTree(spikeStacks, "spike-root"),
+        topFunctions: computeTopFunctions(spikeStacks, 15),
+        sampleCount: spikeStacks.reduce((a, b) => a + b.value, 0),
       };
     }
 
-    const recentSlices = targetSlices.slice(-80);
-    const merged = mergeFoldedStacks(recentSlices.map((s) => s.stacks));
+    // 按指定 sliceId 或 latest 展示
+    if (params.sliceId && params.sliceId !== "latest") {
+      const targetSlice = this.slicesById.get(params.sliceId);
+      const stacks = targetSlice?.stacks ?? [];
+      if (params.mode === "diff" && targetSlice) {
+        const baselineStacks = mergeFoldedStacks(
+          allSlices
+            .filter((s) => s.summary.id !== targetSlice.summary.id && !s.summary.hasSpike)
+            .map((s) => s.stacks)
+        );
+        const { diffs } = compareProfiles(
+          baselineStacks.length > 0 ? baselineStacks : stacks,
+          stacks,
+          200
+        );
+        const diffMap = new Map(diffs.map((d) => [d.functionName, d.deltaPercent]));
+        return {
+          tree: buildFlameGraphTree(stacks, `slice-${targetSlice.summary.sliceIndex}`, diffMap),
+          topFunctions: computeTopFunctions(stacks, 15),
+          sampleCount: stacks.reduce((a, b) => a + b.value, 0),
+          activeSliceId: targetSlice.summary.id,
+        };
+      }
+      return {
+        tree: buildFlameGraphTree(stacks, targetSlice ? `slice-${targetSlice.summary.sliceIndex}` : "root"),
+        topFunctions: computeTopFunctions(stacks, 15),
+        sampleCount: stacks.reduce((a, b) => a + b.value, 0),
+        activeSliceId: targetSlice?.summary.id,
+      };
+    }
+
+    // latest：取最近 1 个时间分片（若只有一个最新分片则展示最新分片）
+    const latestSlice = allSlices[allSlices.length - 1];
+    const latestStacks = latestSlice?.stacks ?? [];
     return {
-      tree: buildFlameGraphTree(merged, "root"),
-      topFunctions: computeTopFunctions(merged, 15),
-      sampleCount: merged.reduce((a, b) => a + b.value, 0),
+      tree: buildFlameGraphTree(latestStacks, latestSlice ? `latest-slice-${latestSlice.summary.sliceIndex}` : "root"),
+      topFunctions: computeTopFunctions(latestStacks, 15),
+      sampleCount: latestStacks.reduce((a, b) => a + b.value, 0),
+      activeSliceId: latestSlice?.summary.id,
     };
   }
 
-  /**
-   * 对比基线期与异常飙升窗口调用栈，输出“代码畸变 vs 业务放大”诊断报告。
-   */
   public analyzeSpikeWindow(spikeWindowId: string): SpikeAnalysisReport {
     const win = this.spikeWindows.get(spikeWindowId);
     if (!win) {
       throw new Error(`未找到异常飙升窗口: ${spikeWindowId}`);
     }
 
-    const spikeSlices = this.slices.filter((s) => s.spikeWindowId === spikeWindowId);
-    const baselineSlices = this.slices.filter(
-      (s) => s.hostId === win.hostId && s.pid === win.pid && !s.isSpike
-    );
+    const allSlices = this.sliceOrder
+      .map((id) => this.slicesById.get(id))
+      .filter((s): s is PersistedSliceFile => Boolean(s))
+      .filter((s) => s.summary.hostId === win.hostId);
 
-    const spikeStacks = mergeFoldedStacks(spikeSlices.map((s) => s.stacks));
-    const baselineStacks = mergeFoldedStacks(baselineSlices.map((s) => s.stacks));
+    const spikeStacks = mergeFoldedStacks(
+      allSlices
+        .filter((s) => s.metrics.some((m) => m.spikeWindowId === spikeWindowId))
+        .map((s) => s.stacks)
+    );
+    const baselineStacks = mergeFoldedStacks(
+      allSlices
+        .filter((s) => !s.summary.hasSpike)
+        .map((s) => s.stacks)
+    );
 
     const { diffs, skewScore, verdict, confidence } = compareProfiles(
       baselineStacks.length > 0 ? baselineStacks : spikeStacks,
@@ -325,21 +543,40 @@ export class TargetMonitor {
     };
   }
 
+  public getSlicesRootDir(): string {
+    return this.slicesRootDir;
+  }
+
   public resetHost(hostId?: string) {
     if (!hostId) {
       this.metrics = [];
-      this.slices = [];
+      this.slicesById.clear();
+      this.sliceOrder = [];
       this.spikeWindows.clear();
       this.activeSpikeByKey.clear();
+      if (fs.existsSync(this.slicesRootDir)) {
+        fs.rmSync(this.slicesRootDir, { recursive: true, force: true });
+      }
       return;
     }
     this.metrics = this.metrics.filter((m) => m.hostId !== hostId);
-    this.slices = this.slices.filter((s) => s.hostId !== hostId);
+    for (const id of [...this.sliceOrder]) {
+      const sl = this.slicesById.get(id);
+      if (sl?.summary.hostId === hostId) {
+        this.slicesById.delete(id);
+      }
+    }
+    this.sliceOrder = this.sliceOrder.filter((id) => this.slicesById.has(id));
     for (const [id, win] of this.spikeWindows.entries()) {
       if (win.hostId === hostId) this.spikeWindows.delete(id);
     }
     for (const key of this.activeSpikeByKey.keys()) {
       if (key.startsWith(`${hostId}:`)) this.activeSpikeByKey.delete(key);
+    }
+    const safeHost = hostId.replace(/[^a-zA-Z0-9._-]/g, "_");
+    const hostSliceDir = path.join(this.slicesRootDir, safeHost);
+    if (fs.existsSync(hostSliceDir)) {
+      fs.rmSync(hostSliceDir, { recursive: true, force: true });
     }
   }
 }

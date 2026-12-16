@@ -161,6 +161,8 @@ export interface InjectionRequest {
   pids?: number[];
   tids?: number[];
   sampleRateHz?: number;
+  reportIntervalSec?: number;
+  sliceDurationSec?: number;
   listenPort?: number;
   useSshTunnel?: boolean;
   bundleName?: string;
@@ -186,6 +188,8 @@ export interface InjectionSession {
   tids: number[];
   targetProcesses?: SessionProcessLanguage[];
   sampleRateHz: number;
+  reportIntervalSec: number;
+  sliceDurationSec: number;
   remoteWorkDir: string;
   remoteAgentPid?: number;
   listenPort: number;
@@ -195,6 +199,22 @@ export interface InjectionSession {
   stoppedAt?: number;
   triggeredBy: string;
   bundlePath: string;
+}
+
+export interface TimeSliceSummary {
+  id: string;
+  hostId: string;
+  sessionId: string;
+  sliceIndex: number;
+  startTime: number;
+  endTime: number;
+  durationSec: number;
+  sampleCount: number;
+  cpuAvg: number;
+  cpuPeak: number;
+  memAvgMb: number;
+  hasSpike: boolean;
+  topFunction: string;
 }
 
 export interface FoldedStackEntry {

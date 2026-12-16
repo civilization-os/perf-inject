@@ -220,6 +220,7 @@ async function handleApiRequest(
       wsUrl: `ws://127.0.0.1:${addr}/ws`,
       bundlesDir: ctx.injector.getBundlesDir(),
       userBundlesDir: ctx.injector.bundleManager.userBundlesDir,
+      slicesDir: ctx.targetMonitor.getSlicesRootDir(),
       bundles: ctx.injector.bundleManager.listBundles(),
       mcpEntry: path.resolve(__dirname, "index.js"),
     });
@@ -357,6 +358,7 @@ async function handleApiRequest(
       ctx.healthGuard.updatePolicy(body.policyOverride);
     }
     const session = await ctx.injector.startInjection(body);
+    ctx.targetMonitor.configureSessionSlice(session.id, session.sliceDurationSec);
     sendJson(res, 200, { session });
     return;
   }
@@ -406,13 +408,24 @@ async function handleApiRequest(
     return;
   }
 
+  if (method === "GET" && pathname === "/api/slices") {
+    const hostId = url.searchParams.get("hostId") ?? undefined;
+    const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    const page = Number(url.searchParams.get("page") || "1");
+    const pageSize = Number(url.searchParams.get("pageSize") || "12");
+    sendJson(res, 200, ctx.targetMonitor.listTimeSlices({ hostId, sessionId, page, pageSize }));
+    return;
+  }
+
   if (method === "GET" && pathname === "/api/metrics") {
     const hostId = url.searchParams.get("hostId") ?? undefined;
+    const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    const sliceId = url.searchParams.get("sliceId") ?? undefined;
     const pidRaw = url.searchParams.get("pid");
     const pid = pidRaw ? Number(pidRaw) : undefined;
-    const limit = Number(url.searchParams.get("limit") || "120");
+    const limit = Number(url.searchParams.get("limit") || "180");
     sendJson(res, 200, {
-      metrics: ctx.targetMonitor.getMetrics({ hostId, pid, limit }),
+      metrics: ctx.targetMonitor.getMetrics({ hostId, sessionId, sliceId, pid, limit }),
     });
     return;
   }
@@ -433,11 +446,13 @@ async function handleApiRequest(
 
   if (method === "GET" && pathname === "/api/flamegraph") {
     const hostId = url.searchParams.get("hostId") ?? undefined;
+    const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    const sliceId = url.searchParams.get("sliceId") ?? undefined;
     const pidRaw = url.searchParams.get("pid");
     const pid = pidRaw ? Number(pidRaw) : undefined;
     const spikeWindowId = url.searchParams.get("spikeWindowId") ?? undefined;
     const mode = (url.searchParams.get("mode") as "normal" | "diff" | null) ?? "normal";
-    const flame = ctx.targetMonitor.getFlameGraph({ hostId, pid, spikeWindowId, mode });
+    const flame = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, pid, spikeWindowId, mode });
     sendJson(res, 200, flame);
     return;
   }
