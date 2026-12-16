@@ -10,6 +10,7 @@ import type {
   HostProfile,
   InjectionRequest,
   InjectionSession,
+  OperationLogEntry,
   PreflightReport,
   ProcessInContainer,
   ThreadInfo,
@@ -32,6 +33,9 @@ export class EbpfInjector {
   private autoRules = new Map<string, AutoScriptRule>();
   private cachedContainers = new Map<string, ContainerNode[]>();
   private reverseTunnels = new Map<string, { hostId: string; remotePort: number }>();
+  private remoteUids = new Map<string, number>();
+  private opLogs: OperationLogEntry[] = [];
+  private opLogListener?: (entry: OperationLogEntry) => void;
   private localBridgePort = 14580;
   private localBridgeToken = "";
   public readonly bundleManager: BundleManager;
@@ -46,6 +50,35 @@ export class EbpfInjector {
   public setLocalBridgeInfo(port: number, token: string) {
     this.localBridgePort = port;
     this.localBridgeToken = token;
+  }
+
+  public onOpLog(listener: (entry: OperationLogEntry) => void) {
+    this.opLogListener = listener;
+  }
+
+  public listOpLogs(hostId?: string, limit = 120): OperationLogEntry[] {
+    const filtered = hostId ? this.opLogs.filter((l) => l.hostId === hostId) : this.opLogs;
+    return filtered.slice(-limit).reverse();
+  }
+
+  public clearOpLogs(hostId?: string) {
+    if (!hostId) {
+      this.opLogs = [];
+      return;
+    }
+    this.opLogs = this.opLogs.filter((l) => l.hostId !== hostId);
+  }
+
+  private emitOpLog(entry: Omit<OperationLogEntry, "id" | "timestamp">): OperationLogEntry {
+    const full: OperationLogEntry = {
+      ...entry,
+      id: `log_${crypto.randomBytes(3).toString("hex")}`,
+      timestamp: Date.now(),
+    };
+    this.opLogs.push(full);
+    if (this.opLogs.length > 400) this.opLogs.shift();
+    this.opLogListener?.(full);
+    return full;
   }
 
   public listHosts(environment?: EnvironmentTier): HostProfile[] {
@@ -167,7 +200,110 @@ export class EbpfInjector {
     this.clients.set(hostId, client);
     host.connected = true;
     host.lastCheckedAt = Date.now();
+    this.emitOpLog({
+      hostId,
+      actor: "system",
+      stage: "SSH 通道连接",
+      status: "ok",
+      command: `ssh ${host.username}@${host.host}:${host.port}`,
+      detail: `SSH 会话已建立（认证方式: ${host.authType}）`,
+    });
     return host;
+  }
+
+  private async ensurePrivilegeWrapped(
+    hostId: string,
+    rawCmd: string,
+    actor: OperationLogEntry["actor"],
+    sessionId?: string
+  ): Promise<{ execCmd: string; displayCmd: string; privilegeLabel: string }> {
+    const host = this.hosts.get(hostId);
+    if (!host || host.authType === "simulated") {
+      return { execCmd: rawCmd, displayCmd: rawCmd, privilegeLabel: "simulated" };
+    }
+
+    let uid = this.remoteUids.get(hostId);
+    if (uid === undefined) {
+      const uidRaw = (await this.execRemote(hostId, "id -u", 5_000)).trim();
+      uid = Number(uidRaw);
+      if (Number.isFinite(uid)) this.remoteUids.set(hostId, uid);
+    }
+
+    const mode = host.privilegeMode ?? "auto";
+    if (uid === 0 || mode === "direct_root") {
+      return {
+        execCmd: rawCmd,
+        displayCmd: rawCmd,
+        privilegeLabel: uid === 0 ? "root 直连 (uid=0)" : "直连执行",
+      };
+    }
+
+    const b64 = Buffer.from(rawCmd, "utf-8").toString("base64");
+    const runViaSh = `echo ${b64} | base64 -d | sh`;
+    const pass = (host.rootPassword || host.password || "").replace(/'/g, "'\\''");
+
+    if (mode === "su_root") {
+      this.emitOpLog({
+        hostId,
+        sessionId,
+        actor,
+        stage: "切换 root 权限",
+        status: "ok",
+        command: `su - root -c "<payload>"`,
+        detail: `登录用户 ${host.username} (uid=${uid}) → 使用 su - root 切换 root 执行（密码已脱敏）`,
+      });
+      return {
+        execCmd: `printf '%s\\n' '${pass}' | su - root -c '${runViaSh}'`,
+        displayCmd: `su - root -c "${rawCmd.slice(0, 120)}${rawCmd.length > 120 ? "..." : ""}"`,
+        privilegeLabel: `su - root (来自 ${host.username})`,
+      };
+    }
+
+    // sudo / auto 模式：优先试免密 sudo -n，否则走 sudo -S
+    const canNoPass = (await this.execRemote(hostId, "sudo -n true 2>/dev/null && echo OK || echo NEED_PASS", 4_000)).trim() === "OK";
+    if (canNoPass) {
+      this.emitOpLog({
+        hostId,
+        sessionId,
+        actor,
+        stage: "sudo 免密提权",
+        status: "ok",
+        command: `sudo -n sh -c "<payload>"`,
+        detail: `登录用户 ${host.username} (uid=${uid}) → 已通过 sudo -n 提权`,
+      });
+      return {
+        execCmd: `sudo -n sh -c '${runViaSh}'`,
+        displayCmd: `sudo -n ${rawCmd.slice(0, 120)}`,
+        privilegeLabel: `sudo 免密 (来自 ${host.username})`,
+      };
+    }
+
+    if (pass) {
+      this.emitOpLog({
+        hostId,
+        sessionId,
+        actor,
+        stage: "sudo 密码提权",
+        status: "ok",
+        command: `printf '******' | sudo -S sh -c "<payload>"`,
+        detail: `登录用户 ${host.username} (uid=${uid}) → 使用 sudo -S 提权（密码已脱敏）`,
+      });
+      return {
+        execCmd: `printf '%s\\n' '${pass}' | sudo -S -p '' sh -c '${runViaSh}'`,
+        displayCmd: `sudo -S ${rawCmd.slice(0, 120)}`,
+        privilegeLabel: `sudo -S (来自 ${host.username})`,
+      };
+    }
+
+    this.emitOpLog({
+      hostId,
+      sessionId,
+      actor,
+      stage: "权限提示",
+      status: "warn",
+      detail: `当前用户 ${host.username} (uid=${uid}) 非 root 且未配置 sudo/root 密码，以普通权限尝试执行`,
+    });
+    return { execCmd: rawCmd, displayCmd: rawCmd, privilegeLabel: `普通用户 uid=${uid}` };
   }
 
   private execRemote(hostId: string, command: string, timeoutMs = 10_000): Promise<string> {
@@ -241,13 +377,25 @@ export class EbpfInjector {
       "command -v docker >/dev/null && echo docker; command -v crictl >/dev/null && echo containerd; command -v podman >/dev/null && echo podman",
     ].join("; echo '---SPLIT---'; ");
 
+    const t0 = Date.now();
+    this.emitOpLog({
+      hostId,
+      actor: "system",
+      stage: "内核 Preflight 预检",
+      status: "running",
+      command: "uname -r; uname -m; test -e /sys/kernel/btf/vmlinux; id -u",
+      detail: "检查 Linux 内核版本、CO-RE BTF 支持及权限",
+    });
+
     const raw = await this.execRemote(hostId, probeCmd, 12_000);
     const parts = raw.split("---SPLIT---").map((s) => s.trim());
     const kernelVersion = parts[0] || "unknown";
     const arch = parts[1] || "unknown";
     const btfSupported = parts[2] === "BTF_OK";
     const uid = Number(parts[3] ?? "1000");
-    const hasPrivilege = uid === 0;
+    this.remoteUids.set(hostId, uid);
+    const mode = host.privilegeMode ?? "auto";
+    const hasPrivilege = uid === 0 || mode === "sudo" || mode === "su_root" || Boolean(host.rootPassword);
     const cpuCores = Number(parts[4] || "1");
     const freeMemMb = Number(parts[5] || "0");
     const availableRuntimes = (parts[6] || "")
@@ -267,24 +415,37 @@ export class EbpfInjector {
     if (!btfSupported) {
       issues.push("缺少 /sys/kernel/btf/vmlinux，CO-RE 免编译运行可能受限");
     }
-    if (!hasPrivilege) {
-      issues.push("当前账号非 root，需要确认已授予 CAP_BPF 与 CAP_PERFMON 能力");
+    if (uid !== 0 && !hasPrivilege) {
+      issues.push("当前账号非 root，建议配置 sudo 或 su 切换 root");
     }
 
-    return {
+    const report: PreflightReport = {
       hostId,
       ok: issues.length === 0,
       kernelVersion,
       arch,
       btfSupported,
       hasPrivilege,
-      privilegeDetail: hasPrivilege ? "uid=0(root)" : `uid=${uid} (非 root，需 CAP_BPF)`,
+      privilegeDetail:
+        uid === 0
+          ? "uid=0(root 直连)"
+          : `uid=${uid} (${host.username} · 提权模式: ${mode})`,
       cpuCores,
       freeMemMb,
       availableRuntimes,
       issues,
       checkedAt: Date.now(),
     };
+
+    this.emitOpLog({
+      hostId,
+      actor: "system",
+      stage: "内核 Preflight 预检",
+      status: report.ok ? "ok" : "warn",
+      detail: `Kernel ${kernelVersion} (${arch}) · ${btfSupported ? "BTF 就绪" : "缺 BTF"} · ${report.privilegeDetail}`,
+      durationMs: Date.now() - t0,
+    });
+    return report;
   }
 
   /**
@@ -306,24 +467,79 @@ export class EbpfInjector {
       await this.connectHost(hostId);
     }
 
-    // 远程真实探测 Docker 容器及内部进程/线程
-    const script = `
-      if command -v docker >/dev/null 2>&1; then
+    const t0 = Date.now();
+    // 精准按容器 PID Namespace + K8s Pod 标签 + 关键进程细节 (FD / 监听端口 / cmdline) 探测
+    const rawScript = `
+      emit_proc_details() {
+        local pids="$1"
+        for p in $pids; do
+          [ -d "/proc/$p" ] || continue
+          local pinfo=$(ps -p "$p" -o ppid=,user=,pcpu=,pmem=,rss=,etime=,comm= --no-headers 2>/dev/null)
+          [ -n "$pinfo" ] || continue
+          local cmd=$(tr '\\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | tr '|' ' ')
+          local fdc=$(ls -1 "/proc/$p/fd" 2>/dev/null | wc -l)
+          local ports=$(ss -lntp 2>/dev/null | awk -v pid="pid=$p," '$0 ~ pid {print $4}' | paste -sd, -)
+          echo "PROC_META|$p|$pinfo|$fdc|$ports|$cmd"
+          ps -L -p "$p" -o tid=,pcpu=,stat=,comm= --no-headers 2>/dev/null | head -n 40 | awk -v pid="$p" '{print "THREAD|"pid"|"$1"|"$2"|"$3"|"$4}'
+        done
+      }
+
+      if command -v docker >/dev/null 2>&1 && docker ps -q >/dev/null 2>&1; then
         docker ps --format '{{.ID}}|{{.Names}}|{{.Image}}|{{.Status}}' | while IFS='|' read -r cid cname cimg cstatus; do
-          pid=$(docker inspect -f '{{.State.Pid}}' "$cid" 2>/dev/null)
-          echo "CONTAINER|$cid|$cname|$cimg|$cstatus|$pid"
-          if [ -n "$pid" ] && [ "$pid" != "0" ]; then
-            ps -eLo pid,tid,pcpu,pmem,rss,comm,args --no-headers | awk -v rootpid="$pid" 'NR<=200 {print "PROC|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|"$7}'
+          meta=$(docker inspect -f '{{.State.Pid}}|{{.RestartCount}}|{{.NetworkSettings.IPAddress}}|{{index .Config.Labels "io.kubernetes.pod.name"}}|{{index .Config.Labels "io.kubernetes.pod.namespace"}}|{{index .Config.Labels "io.kubernetes.container.name"}}|{{.HostConfig.NanoCpus}}|{{.HostConfig.Memory}}|{{.State.StartedAt}}' "$cid" 2>/dev/null)
+          rootpid=$(echo "$meta" | cut -d'|' -f1)
+          echo "CONTAINER|docker|$cid|$cname|$cimg|$cstatus|$meta"
+          if [ -n "$rootpid" ] && [ "$rootpid" != "0" ]; then
+            target_ns=$(readlink "/proc/$rootpid/ns/pid" 2>/dev/null)
+            cpids=""
+            for pdir in /proc/[0-9]*; do
+              p=\${pdir##*/}
+              pns=$(readlink "$pdir/ns/pid" 2>/dev/null)
+              if [ -n "$target_ns" ] && [ "$pns" = "$target_ns" ]; then
+                cpids="$cpids $p"
+              fi
+            done
+            emit_proc_details "$cpids"
           fi
         done
-      else
-        echo "CONTAINER|host|host-processes|linux-host|running|1"
-        ps -eLo pid,tid,pcpu,pmem,rss,comm,args --no-headers | head -n 80 | awk '{print "PROC|"$1"|"$2"|"$3"|"$4"|"$5"|"$6"|"$7}'
       fi
+
+      if command -v crictl >/dev/null 2>&1 && crictl ps -q >/dev/null 2>&1; then
+        crictl ps --output json 2>/dev/null | head -n 1 >/dev/null && crictl ps -o table 2>/dev/null | tail -n +2 | while read -r cid img created state cname attempt podid podname ns rest; do
+          [ -n "$cid" ] || continue
+          rootpid=$(crictl inspect --output go-template --template '{{.info.pid}}' "$cid" 2>/dev/null)
+          echo "CONTAINER|containerd|$cid|$cname|$img|$state|$rootpid|$attempt||$podname|$ns|$cname|0|0|$created"
+          if [ -n "$rootpid" ] && [ "$rootpid" != "0" ]; then
+            target_ns=$(readlink "/proc/$rootpid/ns/pid" 2>/dev/null)
+            cpids=""
+            for pdir in /proc/[0-9]*; do
+              p=\${pdir##*/}
+              [ "$(readlink "$pdir/ns/pid" 2>/dev/null)" = "$target_ns" ] && cpids="$cpids $p"
+            done
+            emit_proc_details "$cpids"
+          fi
+        done
+      fi
+
+      echo "CONTAINER|host|host-top|宿主机关键进程|linux-host|running|1|0|||||0|0|"
+      hpids=$(ps -eo pid --sort=-pcpu --no-headers | head -n 12)
+      emit_proc_details "$hpids"
     `;
-    const raw = await this.execRemote(hostId, script, 15_000);
+
+    const wrapped = await this.ensurePrivilegeWrapped(hostId, rawScript, "system");
+    const raw = await this.execRemote(hostId, wrapped.execCmd, 20_000);
     const containers = this.parseContainerProbeOutput(raw);
     this.cachedContainers.set(hostId, containers);
+
+    this.emitOpLog({
+      hostId,
+      actor: "system",
+      stage: "探测容器/Pod 与进程",
+      status: "ok",
+      command: `discover_containers (${wrapped.privilegeLabel})`,
+      detail: `发现 ${containers.length} 个容器/分组，共 ${containers.reduce((a, b) => a + b.processes.length, 0)} 个可监控进程`,
+      durationMs: Date.now() - t0,
+    });
     return containers;
   }
 
@@ -333,57 +549,89 @@ export class EbpfInjector {
     const procMap = new Map<number, ProcessInContainer>();
 
     for (const line of raw.split(/\r?\n/)) {
+      if (!line.trim()) continue;
       const cols = line.split("|");
       if (cols[0] === "CONTAINER") {
         if (current) {
           current.processes = Array.from(procMap.values());
+          current.cpuPercent = Number(current.processes.reduce((s, p) => s + p.cpuPercent, 0).toFixed(1));
+          current.memMb = Number(current.processes.reduce((s, p) => s + p.rssMb, 0).toFixed(1));
           containers.push(current);
           procMap.clear();
         }
+        const runtime = (cols[1] as ContainerNode["runtime"]) || "docker";
+        const nanoCpus = Number(cols[12] || "0");
+        const memBytes = Number(cols[13] || "0");
         current = {
-          id: cols[1] || "unknown",
-          name: cols[2] || "unknown",
-          runtime: cols[1] === "host" ? "host" : "docker",
-          image: cols[3] || "",
-          status: cols[4] || "running",
+          id: cols[2] || "unknown",
+          name: cols[3] || "unknown",
+          runtime,
+          image: cols[4] || "",
+          status: cols[5] || "running",
+          rootPid: Number(cols[6] || "0") || undefined,
+          restartCount: Number(cols[7] || "0") || 0,
+          podIp: cols[8] || undefined,
+          podName: cols[9] || undefined,
+          podNamespace: cols[10] || undefined,
+          podContainerName: cols[11] || undefined,
+          cpuLimit: nanoCpus > 0 ? `${(nanoCpus / 1e9).toFixed(2)} cores` : undefined,
+          memLimit: memBytes > 0 ? `${Math.round(memBytes / (1024 * 1024))} MB` : undefined,
+          startedAt: cols[14] || undefined,
           cpuPercent: 0,
           memMb: 0,
           processes: [],
         };
-      } else if (cols[0] === "PROC" && current) {
+      } else if (cols[0] === "PROC_META" && current) {
+        const pid = Number(cols[1]);
+        const psFields = (cols[2] || "").trim().split(/\s+/);
+        const ppid = Number(psFields[0]) || 0;
+        const user = psFields[1] || "root";
+        const cpu = Number(psFields[2]) || 0;
+        const mem = Number(psFields[3]) || 0;
+        const rssMb = Number(((Number(psFields[4]) || 0) / 1024).toFixed(1));
+        const uptime = psFields[5] || "";
+        const comm = psFields.slice(6).join(" ") || "proc";
+        const fdCount = Number(cols[3]) || 0;
+        const listenPorts = (cols[4] || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const cmdline = (cols.slice(5).join("|") || "").trim() || comm;
+
+        procMap.set(pid, {
+          pid,
+          ppid,
+          user,
+          comm,
+          cmdline,
+          cpuPercent: cpu,
+          memPercent: mem,
+          rssMb,
+          fdCount,
+          uptime,
+          listenPorts,
+          languageProbe: detectProcessLanguage({ comm, cmdline }),
+          threads: [],
+        });
+      } else if (cols[0] === "THREAD" && current) {
         const pid = Number(cols[1]);
         const tid = Number(cols[2]);
         const cpu = Number(cols[3]) || 0;
-        const mem = Number(cols[4]) || 0;
-        const rssMb = Number(((Number(cols[5]) || 0) / 1024).toFixed(1));
-        const comm = cols[6] || "proc";
-        const cmdline = cols.slice(7).join(" ") || comm;
-        let proc = procMap.get(pid);
-        if (!proc) {
-          proc = {
-            pid,
-            comm,
-            cmdline,
+        const state = cols[4] || "R";
+        const name = cols[5] || "thread";
+        const proc = procMap.get(pid);
+        if (proc) {
+          proc.threads.push({
+            tid,
+            name,
+            state,
             cpuPercent: cpu,
-            memPercent: mem,
-            rssMb,
-            languageProbe: detectProcessLanguage({ comm, cmdline }),
-            threads: [],
-          };
-          procMap.set(pid, proc);
+            rssMb: proc.rssMb,
+          });
         }
-        const thread: ThreadInfo = {
-          tid,
-          name: comm,
-          state: "R",
-          cpuPercent: cpu,
-          rssMb,
-        };
-        proc.threads.push(thread);
       }
     }
     if (current) {
       current.processes = Array.from(procMap.values());
+      current.cpuPercent = Number(current.processes.reduce((s, p) => s + p.cpuPercent, 0).toFixed(1));
+      current.memMb = Number(current.processes.reduce((s, p) => s + p.rssMb, 0).toFixed(1));
       containers.push(current);
     }
     return containers;
@@ -584,19 +832,49 @@ export class EbpfInjector {
     preferredBundleName?: string,
     useReverseTunnel = true
   ): Promise<void> {
+    const actor = session.mode;
+    this.emitOpLog({
+      hostId,
+      sessionId: session.id,
+      actor,
+      stage: "发起注入请求",
+      status: "running",
+      detail: `触发源: ${session.triggeredBy} · 目标容器: ${session.containerName || "宿主机"} · PID: ${session.pids.join(",") || "自动锁定"}`,
+    });
+
     if (!this.clients.has(hostId)) {
       await this.connectHost(hostId);
     }
     const client = this.clients.get(hostId)!;
 
-    // 按远端真实架构自动匹配对应架构的离线压缩包
+    // 1. 探测远端架构并匹配压缩包
     const archOut = (await this.execRemote(hostId, "uname -m", 5_000)).trim();
     const archMatched = this.bundleManager.resolveBundlePath(preferredBundleName, archOut);
     if (!archMatched || !fs.existsSync(archMatched)) {
+      this.emitOpLog({
+        hostId,
+        sessionId: session.id,
+        actor,
+        stage: "匹配 Agent 离线包",
+        status: "error",
+        detail: `未找到适配架构 ${archOut} 的 Agent 压缩包`,
+      });
       throw new Error(`未找到适配远端架构 (${archOut}) 的 Agent 压缩包，请在「应用设置 → Agent 离线包」导入或下载`);
     }
     session.bundlePath = archMatched;
+    const bundleSizeMb = (fs.statSync(archMatched).size / (1024 * 1024)).toFixed(2);
+    this.emitOpLog({
+      hostId,
+      sessionId: session.id,
+      actor,
+      stage: "匹配 Agent 离线包",
+      status: "ok",
+      command: "uname -m",
+      detail: `远端架构 ${archOut} → 匹配 ${path.basename(archMatched)} (${bundleSizeMb} MB)`,
+    });
 
+    // 2. SFTP 上传压缩包
+    const tUpload = Date.now();
     const isZip = archMatched.toLowerCase().endsWith(".zip");
     const remoteArchive = `${session.remoteWorkDir}/${isZip ? "agent.zip" : "agent.tar.gz"}`;
     await this.execRemote(hostId, `mkdir -p ${session.remoteWorkDir}`);
@@ -613,12 +891,34 @@ export class EbpfInjector {
       });
     });
 
+    this.emitOpLog({
+      hostId,
+      sessionId: session.id,
+      actor,
+      stage: "SFTP 分发离线包",
+      status: "ok",
+      command: `sftp put -> ${remoteArchive}`,
+      detail: `已上传 ${bundleSizeMb} MB 到远端目录 ${session.remoteWorkDir}`,
+      durationMs: Date.now() - tUpload,
+    });
+
+    // 3. 建立 SSH 反向隧道
     let ingestUrl = `http://127.0.0.1:${this.localBridgePort}/api/bridge/ingest`;
     if (useReverseTunnel) {
       const remoteTunnelPort = await this.openReverseTunnel(client, session.id, hostId);
       ingestUrl = `http://127.0.0.1:${remoteTunnelPort}/api/bridge/ingest`;
+      this.emitOpLog({
+        hostId,
+        sessionId: session.id,
+        actor,
+        stage: "建立 SSH 反向隧道",
+        status: "ok",
+        command: `ssh -R 127.0.0.1:${remoteTunnelPort}:127.0.0.1:${this.localBridgePort}`,
+        detail: `远端端口 :${remoteTunnelPort} → 本地 eBPFMessageBridge :${this.localBridgePort}`,
+      });
     }
 
+    // 4. 权限提权包装并拉起 Agent
     const extractCmd = isZip ? "unzip -o agent.zip" : "tar -xzf agent.tar.gz";
     const baseName = path.basename(archMatched).toLowerCase();
     const pidArg = session.pids.length > 0 ? `--pid=${session.pids[0]}` : "";
@@ -634,12 +934,28 @@ export class EbpfInjector {
       startCmd = `chmod +x ./perf-inject-agent; nohup ./perf-inject-agent --session-id=${session.id} --host-id=${hostId} --ingest-url=${ingestUrl} ${tokenArg} ${pidArg} --http-address=:${session.listenPort} --interval=5 > agent.log 2>&1 & echo $!`;
     }
 
-    const launchCmd = [`cd ${session.remoteWorkDir}`, extractCmd, startCmd].join(" && ");
-    const pidOut = await this.execRemote(hostId, launchCmd, 15_000);
+    const rawLaunch = [`cd ${session.remoteWorkDir}`, extractCmd, startCmd].join(" && ");
+    const wrapped = await this.ensurePrivilegeWrapped(hostId, rawLaunch, actor, session.id);
+    const tLaunch = Date.now();
+    const pidOut = await this.execRemote(hostId, wrapped.execCmd, 15_000);
     const parsedPid = Number(pidOut.trim().split(/\r?\n/).pop());
     if (Number.isFinite(parsedPid) && parsedPid > 0) {
       session.remoteAgentPid = parsedPid;
     }
+
+    const displaySafe = wrapped.displayCmd.replace(/--token=\S+/g, "--token=******");
+    this.emitOpLog({
+      hostId,
+      sessionId: session.id,
+      actor,
+      stage: "解压并启动 Agent",
+      status: session.remoteAgentPid ? "ok" : "warn",
+      command: displaySafe,
+      detail: session.remoteAgentPid
+        ? `已通过 [${wrapped.privilegeLabel}] 启动远程进程 PID=${session.remoteAgentPid}，日志: ${session.remoteWorkDir}/agent.log`
+        : `命令已下发 [${wrapped.privilegeLabel}]，但未解析到明确 PID，请查看远程 agent.log`,
+      durationMs: Date.now() - tLaunch,
+    });
   }
 
   public async stopInjection(sessionId: string, cleanup = true): Promise<InjectionSession> {
@@ -663,12 +979,47 @@ export class EbpfInjector {
     if (host && host.authType !== "simulated" && this.clients.has(host.id)) {
       const killCmd = session.remoteAgentPid ? `kill -TERM ${session.remoteAgentPid} 2>/dev/null || true` : "true";
       const cleanCmd = cleanup ? `rm -rf ${session.remoteWorkDir}` : "true";
-      await this.execRemote(host.id, `${killCmd}; ${cleanCmd}`, 8_000);
+      const wrapped = await this.ensurePrivilegeWrapped(host.id, `${killCmd}; ${cleanCmd}`, "manual", sessionId);
+      await this.execRemote(host.id, wrapped.execCmd, 8_000);
+      this.emitOpLog({
+        hostId: host.id,
+        sessionId,
+        actor: "manual",
+        stage: "停止采集并清理",
+        status: "ok",
+        command: `${killCmd}; ${cleanCmd}`,
+        detail: `已终止远程 PID=${session.remoteAgentPid ?? "?"} 并${cleanup ? "删除临时目录" : "保留日志"}`,
+      });
     }
 
     session.status = "stopped";
     session.stoppedAt = Date.now();
     return session;
+  }
+
+  public async getRemoteAgentLog(sessionId: string, tailLines = 80): Promise<{
+    sessionId: string;
+    logPath: string;
+    content: string;
+  }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`未找到注入会话: ${sessionId}`);
+    const logPath = `${session.remoteWorkDir}/agent.log`;
+    const host = this.hosts.get(session.hostId);
+    if (!host || host.authType === "simulated") {
+      return {
+        sessionId,
+        logPath,
+        content: `[simulated] perf-inject-agent session=${session.id} status=${session.status} pid=${session.remoteAgentPid ?? 0}`,
+      };
+    }
+    if (!this.clients.has(host.id)) {
+      await this.connectHost(host.id);
+    }
+    const cmd = `test -f ${logPath} && tail -n ${tailLines} ${logPath} || echo "(agent.log 尚未生成或已被清理)"`;
+    const wrapped = await this.ensurePrivilegeWrapped(host.id, cmd, "system", sessionId);
+    const content = await this.execRemote(host.id, wrapped.execCmd, 6_000);
+    return { sessionId, logPath, content: content.trim() };
   }
 
   public markSessionStatus(sessionId: string, status: InjectionSession["status"], newSampleRateHz?: number) {

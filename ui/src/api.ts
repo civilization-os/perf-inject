@@ -1,6 +1,20 @@
 export type EnvironmentTier = "prod" | "staging" | "test" | "local";
 export type InjectionMode = "ai" | "manual" | "auto_script";
 export type ProxyMode = "system" | "direct" | "fixed";
+export type PrivilegeMode = "auto" | "direct_root" | "sudo" | "su_root";
+
+export interface OperationLogEntry {
+  id: string;
+  timestamp: number;
+  hostId: string;
+  sessionId?: string;
+  actor: "ai" | "manual" | "auto_script" | "system";
+  stage: string;
+  status: "running" | "ok" | "warn" | "error";
+  command?: string;
+  detail: string;
+  durationMs?: number;
+}
 
 export interface ProxySettings {
   mode: ProxyMode;
@@ -40,6 +54,7 @@ export interface HostProfile {
   port: number;
   username: string;
   authType: "password" | "privateKey" | "local" | "simulated";
+  privilegeMode?: PrivilegeMode;
   tags: string[];
   connected: boolean;
 }
@@ -68,11 +83,16 @@ export interface ThreadInfo {
 
 export interface ProcessInContainer {
   pid: number;
+  ppid?: number;
+  user?: string;
   comm: string;
   cmdline: string;
   cpuPercent: number;
   memPercent: number;
   rssMb: number;
+  fdCount?: number;
+  uptime?: string;
+  listenPorts?: string[];
   languageProbe: {
     language: string;
     readiness: "full" | "partial" | "limited";
@@ -91,6 +111,15 @@ export interface ContainerNode {
   status: string;
   cpuPercent: number;
   memMb: number;
+  podName?: string;
+  podNamespace?: string;
+  podContainerName?: string;
+  podIp?: string;
+  restartCount?: number;
+  cpuLimit?: string;
+  memLimit?: string;
+  startedAt?: string;
+  rootPid?: number;
   processes: ProcessInContainer[];
 }
 
@@ -287,8 +316,14 @@ export const api = {
   deleteBundle: (name: string) =>
     request<{ ok: boolean }>(`/api/bundles/${encodeURIComponent(name)}`, { method: "DELETE" }),
   getHosts: () => request<{ hosts: HostProfile[] }>("/api/hosts"),
-  addHost: (host: Partial<HostProfile> & { password?: string; privateKeyPath?: string }) =>
+  addHost: (host: Partial<HostProfile> & { password?: string; privateKeyPath?: string; rootPassword?: string }) =>
     request<{ host: HostProfile }>("/api/hosts", { method: "POST", body: JSON.stringify(host) }),
+  getOpLogs: (hostId?: string) =>
+    request<{ logs: OperationLogEntry[] }>(`/api/oplogs${hostId ? `?hostId=${encodeURIComponent(hostId)}` : ""}`),
+  clearOpLogs: (hostId?: string) =>
+    request<{ ok: boolean }>("/api/oplogs/clear", { method: "POST", body: JSON.stringify(hostId ? { hostId } : {}) }),
+  getSessionLogs: (sessionId: string) =>
+    request<{ sessionId: string; logPath: string; content: string }>(`/api/sessions/${encodeURIComponent(sessionId)}/logs`),
   deleteHost: (hostId: string) =>
     request<{ ok: boolean; hostId: string }>(`/api/hosts/${encodeURIComponent(hostId)}`, { method: "DELETE" }),
   runPreflight: (hostId: string) =>

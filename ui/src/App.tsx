@@ -39,7 +39,9 @@ import {
   type HealthGuardPolicy,
   type HostProfile,
   type InjectionSession,
+  type OperationLogEntry,
   type PreflightReport,
+  type PrivilegeMode,
   type SpikeAnalysisReport,
   type SpikeWindow,
   type SystemInfo,
@@ -86,6 +88,8 @@ export default function App() {
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [desktopState, setDesktopState] = useState<DesktopBridgeState | null>(null);
+  const [opLogs, setOpLogs] = useState<OperationLogEntry[]>([]);
+  const [activeAgentLog, setActiveAgentLog] = useState<{ sessionId: string; logPath: string; content: string } | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
@@ -101,6 +105,8 @@ export default function App() {
     authType: "password" as "password" | "privateKey",
     password: "",
     privateKeyPath: "",
+    privilegeMode: "auto" as PrivilegeMode,
+    rootPassword: "",
   });
 
   useEffect(() => {
@@ -118,7 +124,7 @@ export default function App() {
       setSelectedHostId(validHostId);
     }
 
-    const [cRes, sRes, rRes, hgRes, mRes, spRes, sysRes] = await Promise.all([
+    const [cRes, sRes, rRes, hgRes, mRes, spRes, sysRes, logRes] = await Promise.all([
       validHostId ? api.getContainers(validHostId) : Promise.resolve({ containers: [] }),
       api.getSessions(),
       api.getAutoRules(),
@@ -126,6 +132,7 @@ export default function App() {
       validHostId ? api.getMetrics(validHostId) : Promise.resolve({ metrics: [] }),
       validHostId ? api.getSpikes(validHostId) : Promise.resolve({ spikes: [] }),
       api.getSystemInfo(),
+      api.getOpLogs(validHostId || undefined),
     ]);
 
     setHosts(hRes.hosts);
@@ -140,6 +147,7 @@ export default function App() {
     setMetrics(mRes.metrics);
     setSpikes(spRes.spikes);
     setSystemInfo(sysRes);
+    setOpLogs(logRes.logs);
     setSelectedSpikeId((prev) => {
       if (prev && spRes.spikes.some((s) => s.id === prev)) return prev;
       return spRes.spikes[0]?.id;
@@ -191,6 +199,8 @@ export default function App() {
         const msg = JSON.parse(ev.data);
         if (msg.event === "bridge:ingested" || msg.event === "bridge:cleared") {
           void refreshHostData(selectedHostId);
+        } else if (msg.event === "bridge:op_log" && msg.data) {
+          setOpLogs((prev) => [msg.data as OperationLogEntry, ...prev].slice(0, 120));
         }
       } catch {
         // ignore
@@ -335,6 +345,8 @@ export default function App() {
         authType: newHost.authType,
         password: newHost.authType === "password" ? newHost.password : undefined,
         privateKeyPath: newHost.authType === "privateKey" ? newHost.privateKeyPath.trim() : undefined,
+        privilegeMode: newHost.privilegeMode,
+        rootPassword: newHost.rootPassword.trim() || undefined,
         tags: ["ssh"],
       });
       setShowAddHost(false);
@@ -347,6 +359,8 @@ export default function App() {
         authType: "password",
         password: "",
         privateKeyPath: "",
+        privilegeMode: "auto",
+        rootPassword: "",
       });
       setSelectedHostId(id);
       await refreshHostData(id);
@@ -481,6 +495,25 @@ export default function App() {
                   placeholder="私钥路径（如 C:\Users\...\.ssh\id_ed25519）"
                   value={newHost.privateKeyPath}
                   onChange={(e) => setNewHost({ ...newHost, privateKeyPath: e.target.value })}
+                />
+              )}
+              <select
+                className="input"
+                value={newHost.privilegeMode}
+                onChange={(e) => setNewHost({ ...newHost, privilegeMode: e.target.value as PrivilegeMode })}
+              >
+                <option value="auto">提权策略：自动（root直连 / sudo）</option>
+                <option value="direct_root">root 直连执行</option>
+                <option value="sudo">普通用户 sudo 提权</option>
+                <option value="su_root">普通用户 su - root 切换</option>
+              </select>
+              {(newHost.username.trim() !== "root" || newHost.privilegeMode === "sudo" || newHost.privilegeMode === "su_root") && (
+                <input
+                  className="input"
+                  type="password"
+                  placeholder="Root / Sudo 提权密码（免密 sudo 可留空）"
+                  value={newHost.rootPassword}
+                  onChange={(e) => setNewHost({ ...newHost, rootPassword: e.target.value })}
                 />
               )}
               <button className="btn btn-primary" onClick={() => void handleCreateHost()} style={{ justifyContent: "center" }}>
@@ -866,11 +899,22 @@ export default function App() {
                                   {open ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                                   <Layers size={15} color="var(--primary)" />
                                   <div>
-                                    <div style={{ fontWeight: 600 }}>
-                                      {c.name} <span className="pill blue">{c.runtime}</span>
+                                    <div style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                      <span>{c.name}</span>
+                                      <span className="pill blue">{c.runtime}</span>
+                                      {c.podName && (
+                                        <span className="pill green mono">
+                                          Pod: {c.podNamespace ? `${c.podNamespace}/` : ""}{c.podName}
+                                        </span>
+                                      )}
+                                      {(c.restartCount ?? 0) > 0 && (
+                                        <span className="pill amber mono">重启 {c.restartCount}</span>
+                                      )}
                                     </div>
-                                    <div className="mono" style={{ fontSize: 11, color: "var(--muted)" }}>
-                                      {c.image} · {c.processes.length} 进程
+                                    <div className="mono" style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
+                                      {c.image} · {c.processes.length} 进程 · CPU {c.cpuPercent}% · Mem {c.memMb}MB
+                                      {c.podIp ? ` · IP ${c.podIp}` : ""}
+                                      {c.cpuLimit || c.memLimit ? ` · 配额 ${c.cpuLimit ?? "-"}/${c.memLimit ?? "-"}` : ""}
                                     </div>
                                   </div>
                                 </div>
@@ -881,25 +925,43 @@ export default function App() {
 
                               {open && (
                                 <div style={{ marginTop: 10, paddingLeft: 12, borderLeft: "2px solid var(--border-strong)", display: "flex", flexDirection: "column", gap: 8 }}>
-                                  {c.processes.map((p) => (
-                                    <div key={p.pid} style={{ background: "var(--card)", borderRadius: 8, padding: 10, border: "1px solid var(--border)" }}>
-                                      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
-                                        <div>
-                                          <span className="mono" style={{ fontWeight: 600 }}>PID {p.pid} · {p.comm}</span>{" "}
-                                          <span className={`pill ${p.languageProbe.readiness === "full" ? "green" : p.languageProbe.readiness === "partial" ? "amber" : "red"}`}>
-                                            {p.languageProbe.language.toUpperCase()} · {p.languageProbe.readiness}
-                                          </span>
+                                  {c.processes.length === 0 ? (
+                                    <div style={{ color: "var(--muted)", fontSize: 11.5, padding: 6 }}>
+                                      该容器当前未发现可附加的用户态进程（可能处于 Pause/Init 状态）
+                                    </div>
+                                  ) : (
+                                    c.processes.map((p) => (
+                                      <div key={p.pid} style={{ background: "var(--card)", borderRadius: 8, padding: 10, border: "1px solid var(--border)" }}>
+                                        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8, flexWrap: "wrap" }}>
+                                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                                            <span className="mono" style={{ fontWeight: 600 }}>PID {p.pid} · {p.comm}</span>
+                                            <span className={`pill ${p.languageProbe.readiness === "full" ? "green" : p.languageProbe.readiness === "partial" ? "amber" : "red"}`}>
+                                              {p.languageProbe.language.toUpperCase()} · {p.languageProbe.readiness}
+                                            </span>
+                                            <span className="pill blue mono">CPU {p.cpuPercent}% · {p.rssMb}MB</span>
+                                          </div>
+                                          <button className="btn" onClick={() => void handleManualInject(c, p.pid)}>
+                                            仅注入此 PID
+                                          </button>
                                         </div>
-                                        <button className="btn" onClick={() => void handleManualInject(c, p.pid)}>
-                                          仅注入此 PID
-                                        </button>
-                                      </div>
-                                      <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
-                                        {p.languageProbe.mechanism}
-                                        {p.languageProbe.warnings.length > 0 && (
-                                          <span style={{ color: "var(--amber)" }}> · {p.languageProbe.warnings.join("；")}</span>
-                                        )}
-                                      </div>
+                                        <div className="mono" style={{ fontSize: 11, color: "var(--muted)", marginTop: 5, wordBreak: "break-all" }}>
+                                          {p.cmdline}
+                                        </div>
+                                        <div className="mono" style={{ fontSize: 11, color: "var(--text-2)", marginTop: 4, display: "flex", gap: 12, flexWrap: "wrap" }}>
+                                          <span>用户: {p.user ?? "root"}</span>
+                                          {p.ppid !== undefined && <span>PPID: {p.ppid}</span>}
+                                          {p.uptime && <span>运行时长: {p.uptime}</span>}
+                                          {p.fdCount !== undefined && <span>FD: {p.fdCount}</span>}
+                                          {p.listenPorts && p.listenPorts.length > 0 && (
+                                            <span style={{ color: "var(--primary)" }}>监听: {p.listenPorts.join(", ")}</span>
+                                          )}
+                                        </div>
+                                        <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 4 }}>
+                                          {p.languageProbe.mechanism}
+                                          {p.languageProbe.warnings.length > 0 && (
+                                            <span style={{ color: "var(--amber)" }}> · {p.languageProbe.warnings.join("；")}</span>
+                                          )}
+                                        </div>
 
                                       <table className="data-table" style={{ marginTop: 8 }}>
                                         <thead>
@@ -921,7 +983,8 @@ export default function App() {
                                         </tbody>
                                       </table>
                                     </div>
-                                  ))}
+                                  ))
+                                  )}
                                 </div>
                               )}
                             </div>
@@ -948,23 +1011,83 @@ export default function App() {
                                 <td><span className="pill blue">{s.mode}</span></td>
                                 <td><span className={`pill ${s.status === "running" ? "green" : s.status === "stopped" ? "blue" : "amber"}`}>{s.status}</span></td>
                                 <td>
-                                  {s.status !== "stopped" && (
-                                    <button className="btn btn-danger" onClick={() => void api.stopInject(s.id).then(() => refreshHostData(selectedHostId))}>
-                                      <Square size={11} /> 停止清理
+                                  <div style={{ display: "flex", gap: 6 }}>
+                                    <button
+                                      className="btn"
+                                      style={{ padding: "2px 8px" }}
+                                      onClick={() => void api.getSessionLogs(s.id).then(setActiveAgentLog)}
+                                    >
+                                      日志
                                     </button>
-                                  )}
+                                    {s.status !== "stopped" && (
+                                      <button className="btn btn-danger" style={{ padding: "2px 8px" }} onClick={() => void api.stopInject(s.id).then(() => refreshHostData(selectedHostId))}>
+                                        <Square size={11} /> 停止
+                                      </button>
+                                    )}
+                                  </div>
                                 </td>
                               </tr>
                             ))}
                           </tbody>
                         </table>
                       )}
+
+                      {activeAgentLog && (
+                        <div style={{ marginTop: 10, borderTop: "1px solid var(--border)", paddingTop: 10 }}>
+                          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 6 }}>
+                            <span className="mono" style={{ fontSize: 11, color: "var(--primary)" }}>{activeAgentLog.logPath}</span>
+                            <button className="btn" style={{ padding: "2px 7px" }} onClick={() => setActiveAgentLog(null)}>收起</button>
+                          </div>
+                          <pre className="mono" style={{ margin: 0, padding: 10, background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 7, fontSize: 11, maxHeight: 160, overflowY: "auto", whiteSpace: "pre-wrap" }}>
+                            {activeAgentLog.content || "(empty)"}
+                          </pre>
+                        </div>
+                      )}
+                    </section>
+
+                    <section className="card">
+                      <div className="card-title">
+                        <span>实时通道与提权审计流（AI / 手动动作全可见）</span>
+                        {opLogs.length > 0 && (
+                          <button className="btn" style={{ padding: "2px 8px" }} onClick={() => void api.clearOpLogs(selectedHostId || undefined).then(() => setOpLogs([]))}>
+                            清空
+                          </button>
+                        )}
+                      </div>
+                      {opLogs.length === 0 ? (
+                        <div style={{ color: "var(--muted)", padding: 18, textAlign: "center" }}>
+                          暂无通道动作记录；执行内核预检、探测或注入后将实时展示每一步提权与指令
+                        </div>
+                      ) : (
+                        <div style={{ maxHeight: 280, overflowY: "auto", display: "flex", flexDirection: "column", gap: 8 }}>
+                          {opLogs.map((log) => (
+                            <div key={log.id} style={{ border: "1px solid var(--border)", borderRadius: 8, padding: "8px 10px", background: "var(--card-2)" }}>
+                              <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                                <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                                  <span className={`dot ${log.status === "ok" ? "green" : log.status === "warn" ? "amber" : log.status === "error" ? "red" : "muted"}`} />
+                                  <strong style={{ fontSize: 12 }}>{log.stage}</strong>
+                                  <span className="pill blue">{log.actor}</span>
+                                </div>
+                                <span className="mono" style={{ fontSize: 10.5, color: "var(--muted)" }}>
+                                  {formatTime(log.timestamp)}{log.durationMs !== undefined ? ` · ${log.durationMs}ms` : ""}
+                                </span>
+                              </div>
+                              <div style={{ fontSize: 11.5, color: "var(--text-2)", marginTop: 4 }}>{log.detail}</div>
+                              {log.command && (
+                                <div className="mono" style={{ fontSize: 10.5, color: "var(--muted)", marginTop: 4, background: "var(--bg)", padding: "4px 7px", borderRadius: 5, wordBreak: "break-all" }}>
+                                  $ {log.command}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
                     </section>
 
                     <section className="card">
                       <div className="card-title"><span>自动触发规则</span></div>
                       {autoRules.length === 0 ? (
-                        <div style={{ color: "var(--muted)", padding: 16, textAlign: "center" }}>暂无自动脚本规则</div>
+                        <div style={{ color: "var(--muted)", padding: 14, textAlign: "center" }}>暂无自动脚本规则</div>
                       ) : (
                         autoRules.map((r) => (
                           <div key={r.id} className="monitor-stat-card" style={{ marginBottom: 8 }}>

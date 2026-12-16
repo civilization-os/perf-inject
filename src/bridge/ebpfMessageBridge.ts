@@ -24,6 +24,9 @@ export class EbpfMessageBridge extends EventEmitter {
     private readonly targetMonitor: TargetMonitor
   ) {
     super();
+    this.injector.onOpLog((entry) => {
+      this.emit("opLog", entry);
+    });
   }
 
   public ingest(payload: BridgeIngestPayload): {

@@ -131,8 +131,12 @@ export async function startPerfHttpServer(
   const onCleared = (payload: unknown) => {
     broadcast("bridge:cleared", payload);
   };
+  const onOpLog = (entry: unknown) => {
+    broadcast("bridge:op_log", entry);
+  };
   ctx.bridge.on("ingested", onIngested);
   ctx.bridge.on("cleared", onCleared);
+  ctx.bridge.on("opLog", onOpLog);
 
   wss.on("connection", (ws, req) => {
     const reqUrl = new URL(req.url || "/ws", "http://127.0.0.1");
@@ -161,6 +165,7 @@ export async function startPerfHttpServer(
       new Promise((resolve) => {
         ctx.bridge.off("ingested", onIngested);
         ctx.bridge.off("cleared", onCleared);
+        ctx.bridge.off("opLog", onOpLog);
         wss.close();
         server.close(() => resolve());
       }),
@@ -321,6 +326,28 @@ async function handleApiRequest(
 
   if (method === "GET" && pathname === "/api/sessions") {
     sendJson(res, 200, { sessions: ctx.injector.listSessions() });
+    return;
+  }
+
+  const sessionLogMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/logs$/);
+  if (method === "GET" && sessionLogMatch) {
+    const sessionId = decodeURIComponent(sessionLogMatch[1]);
+    const tail = Number(url.searchParams.get("tail") || "80");
+    sendJson(res, 200, await ctx.injector.getRemoteAgentLog(sessionId, tail));
+    return;
+  }
+
+  if (method === "GET" && pathname === "/api/oplogs") {
+    const hostId = url.searchParams.get("hostId") ?? undefined;
+    const limit = Number(url.searchParams.get("limit") || "120");
+    sendJson(res, 200, { logs: ctx.injector.listOpLogs(hostId, limit) });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/oplogs/clear") {
+    const body = await readJsonBody<{ hostId?: string }>(req);
+    ctx.injector.clearOpLogs(body.hostId);
+    sendJson(res, 200, { ok: true });
     return;
   }
 

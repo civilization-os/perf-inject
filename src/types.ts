@@ -25,6 +25,8 @@ export interface LanguageProbeResult {
   recommendedFlags: string[];
 }
 
+export type PrivilegeMode = "auto" | "direct_root" | "sudo" | "su_root";
+
 export interface HostProfile {
   id: string;
   name: string;
@@ -35,9 +37,24 @@ export interface HostProfile {
   authType: "password" | "privateKey" | "local" | "simulated";
   password?: string;
   privateKeyPath?: string;
+  privilegeMode?: PrivilegeMode;
+  rootPassword?: string;
   tags: string[];
   connected: boolean;
   lastCheckedAt?: number;
+}
+
+export interface OperationLogEntry {
+  id: string;
+  timestamp: number;
+  hostId: string;
+  sessionId?: string;
+  actor: "ai" | "manual" | "auto_script" | "system";
+  stage: string;
+  status: "running" | "ok" | "warn" | "error";
+  command?: string;
+  detail: string;
+  durationMs?: number;
 }
 
 export interface PreflightReport {
@@ -65,11 +82,16 @@ export interface ThreadInfo {
 
 export interface ProcessInContainer {
   pid: number;
+  ppid?: number;
+  user?: string;
   comm: string;
   cmdline: string;
   cpuPercent: number;
   memPercent: number;
   rssMb: number;
+  fdCount?: number;
+  uptime?: string;
+  listenPorts?: string[];
   languageProbe: LanguageProbeResult;
   threads: ThreadInfo[];
 }
@@ -82,6 +104,15 @@ export interface ContainerNode {
   status: string;
   cpuPercent: number;
   memMb: number;
+  podName?: string;
+  podNamespace?: string;
+  podContainerName?: string;
+  podIp?: string;
+  restartCount?: number;
+  cpuLimit?: string;
+  memLimit?: string;
+  startedAt?: string;
+  rootPid?: number;
   processes: ProcessInContainer[];
 }
 

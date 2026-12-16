@@ -228,4 +228,18 @@ describe("PerfInject Core", () => {
     clearDesktopRuntimeState(process.pid);
     expect(readActiveDesktopRuntime()).toBeNull();
   });
+
+  it("支持读取注入会话远程日志与操作审计日志列表", async () => {
+    const ctx = createPerfInjectContext();
+    ctx.injector.ensureSimulatedHost("prod-order-01");
+    const session = await ctx.injector.startInjection({
+      hostId: "prod-order-01",
+      mode: "ai",
+      triggeredBy: "AI-MCP",
+    });
+    const logRes = await ctx.injector.getRemoteAgentLog(session.id, 20);
+    expect(logRes.sessionId).toBe(session.id);
+    expect(logRes.content).toContain("perf-inject-agent");
+    expect(Array.isArray(ctx.injector.listOpLogs("prod-order-01"))).toBe(true);
+  });
 });

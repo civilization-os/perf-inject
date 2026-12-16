@@ -156,6 +156,29 @@ export const PERF_TOOL_DEFINITIONS = [
     },
   },
   {
+    name: "perf_get_operation_logs",
+    description: "查看最近执行的远程通道与提权审计日志（SSH连接、root/sudo/su切换、SFTP传包、隧道、Agent启动）",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "可选，按主机过滤" },
+        limit: { type: "number", description: "返回条数，默认 50" },
+      },
+    },
+  },
+  {
+    name: "perf_get_session_logs",
+    description: "读取指定注入会话远端 /tmp/perf-inject/<sessionId>/agent.log 运行日志",
+    inputSchema: {
+      type: "object",
+      properties: {
+        sessionId: { type: "string", description: "注入会话 ID" },
+        tailLines: { type: "number", description: "尾部行数，默认 80" },
+      },
+      required: ["sessionId"],
+    },
+  },
+  {
     name: "perf_open_dashboard",
     description: "打开本地 PerfInject 可视化火焰图看板 URL",
     inputSchema: {
@@ -302,6 +325,16 @@ export async function executePerfTool(
         ctx.bridge.emit("cleared", { hostId: hostId ?? null, timestamp: Date.now() });
         return okJson({ ok: true, clearedHostId: hostId ?? "all" });
       }
+      case "perf_get_operation_logs": {
+        const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
+        const limit = typeof args.limit === "number" ? args.limit : 50;
+        return okJson({ logs: ctx.injector.listOpLogs(hostId, limit) });
+      }
+      case "perf_get_session_logs": {
+        const sessionId = requireStr(args.sessionId, "sessionId");
+        const tailLines = typeof args.tailLines === "number" ? args.tailLines : 80;
+        return okJson(await ctx.injector.getRemoteAgentLog(sessionId, tailLines));
+      }
       case "perf_open_dashboard": {
         const base = getDashboardUrl();
         const spike = typeof args.spikeWindowId === "string" ? `?spike=${encodeURIComponent(args.spikeWindowId)}` : "";
@@ -324,7 +357,7 @@ export async function executePerfTool(
 
 export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () => string): Server {
   const server = new Server(
-    { name: "perf-inject", version: "1.0.0" },
+    { name: "perf-inject", version: "1.0.1" },
     { capabilities: { tools: {}, resources: {} } }
   );
 
