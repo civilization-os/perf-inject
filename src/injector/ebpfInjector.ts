@@ -846,6 +846,38 @@ export class EbpfInjector {
     return this.cachedContainers.get(hostId) ?? [];
   }
 
+  private buildReadableSessionId(
+    req: InjectionRequest,
+    targetProcesses: SessionProcessLanguage[]
+  ): string {
+    const slug = (raw: string | undefined, maxLen: number) =>
+      (raw || "")
+        .replace(/[^a-zA-Z0-9-]+/g, "-")
+        .replace(/^-+|-+$/g, "")
+        .slice(0, maxLen);
+
+    const containerPart = slug(req.containerName, 18) || "host";
+    const procComm = slug(targetProcesses[0]?.comm, 14);
+    const scopePart =
+      req.tids && req.tids.length > 0
+        ? `tid${req.tids[0]}`
+        : req.pids && req.pids.length === 1
+          ? `pid${req.pids[0]}`
+          : req.pids && req.pids.length > 1
+            ? `${req.pids.length}pids`
+            : "";
+
+    const parts = [containerPart];
+    if (procComm && procComm.toLowerCase() !== containerPart.toLowerCase()) {
+      parts.push(procComm);
+    }
+    if (scopePart) {
+      parts.push(scopePart);
+    }
+    parts.push(crypto.randomBytes(2).toString("hex"));
+    return parts.join("_");
+  }
+
   /**
    * 注入启动 eBPF Agent（支持 AI / 手动 / 自动脚本三种模式）
    */
@@ -853,7 +885,8 @@ export class EbpfInjector {
     const host = this.hosts.get(req.hostId);
     if (!host) throw new Error(`未找到主机配置: ${req.hostId}`);
 
-    const sessionId = `inj_${crypto.randomBytes(4).toString("hex")}`;
+    const targetProcesses = await this.resolveSessionProcessLanguages(req);
+    const sessionId = this.buildReadableSessionId(req, targetProcesses);
     const sampleRateHz = req.sampleRateHz ?? 19;
     const reportIntervalSec = Math.max(1, Math.round(req.reportIntervalSec ?? 5));
     const sliceDurationSec = Math.max(10, Math.round(req.sliceDurationSec ?? 300));
@@ -867,8 +900,6 @@ export class EbpfInjector {
     if (!resolvedBundle) {
       resolvedBundle = path.join(this.bundlesDir, "perf-inject-agent_linux_amd64.tar.gz");
     }
-
-    const targetProcesses = await this.resolveSessionProcessLanguages(req);
 
     const session: InjectionSession = {
       id: sessionId,

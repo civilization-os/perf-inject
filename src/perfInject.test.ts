@@ -261,9 +261,13 @@ describe("PerfInject Core", () => {
     const session = await ctx.injector.startInjection({
       hostId: "prod-order-01",
       mode: "ai",
+      containerName: "order-settlement-engine",
       pids: [10842],
+      tids: [10851],
       triggeredBy: "AI-MCP",
     });
+    expect(session.id).toContain("order-settlement");
+    expect(session.id).toContain("tid10851");
     expect(session.targetProcesses?.[0]?.language).toBe("go");
     const ingested = ctx.bridge.ingest({
       sessionId: session.id,

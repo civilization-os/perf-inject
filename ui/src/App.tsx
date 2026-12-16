@@ -313,11 +313,13 @@ export default function App() {
     for (const s of sessionsForHost) {
       const prev = byId.get(s.id);
       const isActive = s.status === "running" || s.status === "throttled";
+      const targetName = s.containerName || s.targetProcesses?.[0]?.comm || prev?.label || "host";
+      const tidSuffix = s.tids?.length ? ` · TID:${s.tids[0]}` : s.pids?.length === 1 ? ` · PID:${s.pids[0]}` : "";
       byId.set(s.id, {
         id: s.id,
         status: s.status,
         isActive,
-        label: s.containerName || s.targetProcesses?.[0]?.comm || prev?.label || "host",
+        label: `${targetName}${tidSuffix}`,
         language: s.targetProcesses?.[0]?.language,
         sliceCount: prev?.sliceCount ?? 0,
         sampleCount: prev?.sampleCount ?? 0,
@@ -1712,9 +1714,9 @@ export default function App() {
                             {sortedSessionsForHost.map((s) => (
                               <tr key={s.id}>
                                 <td>
-                                  <div className="mono">{s.id}</div>
+                                  <div className="mono" style={{ wordBreak: "break-all" }}>{s.id}</div>
                                   <div className="mono" style={{ fontSize: 10.5, color: "var(--muted)", marginTop: 2 }}>
-                                    上报 {s.reportIntervalSec ?? 5}s · 分片 {s.sliceDurationSec ?? 300}s
+                                    {s.containerName || "宿主机"} · {s.tids?.length ? `TID:${s.tids.join(",")}` : s.pids?.length ? `PID:${s.pids.join(",")}` : "全容器"} · 上报 {s.reportIntervalSec ?? 5}s / 分片 {s.sliceDurationSec ?? 300}s
                                   </div>
                                   {s.targetProcesses && s.targetProcesses.length > 0 ? (
                                     <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3 }}>
