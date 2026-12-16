@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type CSSProperties } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -34,6 +34,7 @@ import {
   api,
   type AgentHealthSnapshot,
   type AutoScriptRule,
+  type ConsolidatedAnalysisReport,
   type ContainerNode,
   type DesktopBridgeState,
   type EnvironmentTier,
@@ -85,6 +86,8 @@ export default function App() {
   const [spikes, setSpikes] = useState<SpikeWindow[]>([]);
   const [selectedSpikeId, setSelectedSpikeId] = useState<string | undefined>(undefined);
   const [spikeReport, setSpikeReport] = useState<SpikeAnalysisReport | null>(null);
+  const [consolidatedReport, setConsolidatedReport] = useState<ConsolidatedAnalysisReport | null>(null);
+  const uiPrefsLoadedRef = useRef(false);
   const [flameTree, setFlameTree] = useState<FlameNode | null>(null);
   const [topFunctions, setTopFunctions] = useState<TopFunctionStat[]>([]);
   const [activeFlameSliceId, setActiveFlameSliceId] = useState<string | undefined>(undefined);
@@ -170,7 +173,33 @@ export default function App() {
 
   useEffect(() => {
     void window.perfInjectDesktop?.getState().then(setDesktopState).catch(() => {});
+    void api.getSettings().then((s) => {
+      if (s.ui) {
+        if (s.ui.theme) setThemeId(s.ui.theme);
+        if (typeof s.ui.reportIntervalSec === "number") setReportIntervalSec(s.ui.reportIntervalSec);
+        if (typeof s.ui.sliceDurationSec === "number") setSliceDurationSec(s.ui.sliceDurationSec);
+        if (s.ui.flameMode) setFlameMode(s.ui.flameMode);
+        if (s.ui.selectedHostId) setSelectedHostId(s.ui.selectedHostId);
+      }
+      uiPrefsLoadedRef.current = true;
+    }).catch(() => {
+      uiPrefsLoadedRef.current = true;
+    });
   }, []);
+
+  useEffect(() => {
+    if (!uiPrefsLoadedRef.current) return;
+    const t = setTimeout(() => {
+      void api.saveUiSettings({
+        theme: themeId,
+        reportIntervalSec,
+        sliceDurationSec,
+        flameMode,
+        selectedHostId: selectedHostId || undefined,
+      }).catch(() => {});
+    }, 250);
+    return () => clearTimeout(t);
+  }, [themeId, reportIntervalSec, sliceDurationSec, flameMode, selectedHostId]);
 
   useEffect(() => {
     setSelectedSessionFilter("");
@@ -190,11 +219,12 @@ export default function App() {
         setTopFunctions([]);
         setActiveFlameSliceId(undefined);
         setSpikeReport(null);
+        setConsolidatedReport(null);
         return;
       }
 
       try {
-        const [slRes, mRes, fgRes] = await Promise.all([
+        const [slRes, mRes, fgRes, consRes] = await Promise.all([
           api.getSlices({
             hostId: selectedHostId,
             sessionId: selectedSessionFilter || undefined,
@@ -212,7 +242,11 @@ export default function App() {
             sessionId: selectedSessionFilter || undefined,
             sliceId: selectedSliceId,
             spikeWindowId: selectedSpikeId,
-            mode: selectedSpikeId ? flameMode : "normal",
+            mode: selectedSpikeId || selectedSliceId === "all" ? flameMode : "normal",
+          }),
+          api.getConsolidatedAnalysis({
+            hostId: selectedHostId,
+            sessionId: selectedSessionFilter || undefined,
           }),
         ]);
         if (cancelled) return;
@@ -226,6 +260,7 @@ export default function App() {
         setFlameTree(fgRes.tree);
         setTopFunctions(fgRes.topFunctions);
         setActiveFlameSliceId(fgRes.activeSliceId);
+        setConsolidatedReport(consRes.report);
 
         if (selectedSpikeId) {
           const rep = await api.analyzeSpike(selectedSpikeId);
@@ -894,6 +929,16 @@ export default function App() {
                             <Activity size={12.5} color="var(--primary)" />
                             <strong>最新实时 (latest)</strong>
                           </button>
+                          <button
+                            className={`spike-chip ${selectedSliceId === "all" && !selectedSpikeId ? "active" : ""}`}
+                            onClick={() => {
+                              setSelectedSliceId("all");
+                              setSelectedSpikeId(undefined);
+                            }}
+                          >
+                            <Layers size={12.5} color="var(--primary)" />
+                            <strong>整合全部分片 (all)</strong>
+                          </button>
                           {sliceData.slices.map((sl) => (
                             <button
                               key={sl.id}
@@ -915,13 +960,33 @@ export default function App() {
                   </section>
 
                   <section className="card">
-                    <div className="card-title">
-                      <span>AI 飙升归因结论</span>
-                      {spikeReport && (
-                        <span className={`pill ${spikeReport.verdict === "code_anomaly" ? "red" : spikeReport.verdict === "business_scaling" ? "green" : "amber"}`}>
-                          {spikeReport.verdict === "code_anomaly" ? "代码异常热点" : spikeReport.verdict === "business_scaling" ? "业务正常等比放大" : "混合因素"}
-                        </span>
-                      )}
+                    <div className="card-title" style={{ flexWrap: "wrap", gap: 6 }}>
+                      <span>{spikeReport ? "AI 飙升归因结论" : "跨分片整合分析与 AI 结论"}</span>
+                      {spikeReport ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className={`pill ${spikeReport.conclusionSource === "ai" ? "green" : "amber"}`}>
+                            {spikeReport.conclusionSource === "ai"
+                              ? `AI MCP 已归因${spikeReport.aiConclusion?.author ? ` · ${spikeReport.aiConclusion.author}` : ""}`
+                              : "规则初判 · 待 AI MCP 复核"}
+                          </span>
+                          <span className={`pill ${spikeReport.verdict === "code_anomaly" ? "red" : spikeReport.verdict === "business_scaling" ? "green" : "amber"}`}>
+                            {spikeReport.verdict === "code_anomaly" ? "代码异常热点" : spikeReport.verdict === "business_scaling" ? "业务正常等比放大" : "混合因素"}
+                          </span>
+                        </div>
+                      ) : consolidatedReport ? (
+                        <div style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                          <span className={`pill ${consolidatedReport.conclusionSource === "ai" ? "green" : "blue"}`}>
+                            {consolidatedReport.conclusionSource === "ai"
+                              ? `AI MCP 已回写${consolidatedReport.author ? ` · ${consolidatedReport.author}` : ""}`
+                              : "整合汇总 · 待 AI 归因"}
+                          </span>
+                          {consolidatedReport.verdict && (
+                            <span className={`pill ${consolidatedReport.verdict === "code_anomaly" ? "red" : consolidatedReport.verdict === "business_scaling" ? "green" : "amber"}`}>
+                              {consolidatedReport.verdict === "code_anomaly" ? "代码异常热点" : consolidatedReport.verdict === "business_scaling" ? "业务正常等比放大" : "混合因素"}
+                            </span>
+                          )}
+                        </div>
+                      ) : null}
                     </div>
                     {spikeReport ? (
                       <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
@@ -943,6 +1008,14 @@ export default function App() {
                         </div>
                         <div style={{ background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, padding: 10, fontSize: 12 }}>
                           {spikeReport.diagnosis.map((line, i) => <div key={i}>{line}</div>)}
+                          {spikeReport.recommendations && spikeReport.recommendations.length > 0 && (
+                            <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed var(--border)", color: "var(--text-2)" }}>
+                              <strong>AI 优化建议：</strong>
+                              {spikeReport.recommendations.map((rec, i) => (
+                                <div key={i}>• {rec}</div>
+                              ))}
+                            </div>
+                          )}
                         </div>
                         <table className="data-table">
                           <thead>
@@ -961,9 +1034,62 @@ export default function App() {
                           </tbody>
                         </table>
                       </div>
+                    ) : consolidatedReport && consolidatedReport.sliceCount > 0 ? (
+                      <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
+                        <div className="grid-3">
+                          <div className="monitor-stat-card">
+                            <span>整合分片 / 样本</span>
+                            <strong className="mono" style={{ fontSize: 14 }}>
+                              {consolidatedReport.sliceCount} 片 · {consolidatedReport.totalSamples} 样
+                            </strong>
+                          </div>
+                          <div className="monitor-stat-card">
+                            <span>CPU 均值 / 峰值</span>
+                            <strong className="mono" style={{ fontSize: 14 }}>
+                              {consolidatedReport.cpuAvg}% / {consolidatedReport.cpuPeak}%
+                            </strong>
+                          </div>
+                          <div className="monitor-stat-card">
+                            <span>内存峰值 / 飙升</span>
+                            <strong className="mono" style={{ fontSize: 14 }}>
+                              {consolidatedReport.memPeakMb}MB · {consolidatedReport.spikeCount}窗
+                            </strong>
+                          </div>
+                        </div>
+                        <div style={{ background: "var(--bg)", border: "1px solid var(--border)", borderRadius: 8, padding: 10, fontSize: 12 }}>
+                          <div style={{ fontWeight: 600, marginBottom: 4 }}>{consolidatedReport.summary}</div>
+                          {consolidatedReport.diagnosis.map((line, i) => (
+                            <div key={i} style={{ color: "var(--text-2)" }}>{line}</div>
+                          ))}
+                          {consolidatedReport.recommendations && consolidatedReport.recommendations.length > 0 && (
+                            <div style={{ marginTop: 8, paddingTop: 8, borderTop: "1px dashed var(--border)", color: "var(--text-2)" }}>
+                              <strong>AI 建议：</strong>
+                              {consolidatedReport.recommendations.map((rec, i) => (
+                                <div key={i}>• {rec}</div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                        {consolidatedReport.topFunctions.length > 0 && (
+                          <table className="data-table">
+                            <thead>
+                              <tr><th>整合 Top 函数</th><th>Self%</th><th>Total%</th></tr>
+                            </thead>
+                            <tbody>
+                              {consolidatedReport.topFunctions.slice(0, 5).map((f) => (
+                                <tr key={f.functionName}>
+                                  <td className="mono">{f.functionName}</td>
+                                  <td className="mono">{f.selfPercent}%</td>
+                                  <td className="mono">{f.totalPercent}%</td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        )}
+                      </div>
                     ) : (
                       <div style={{ color: "var(--muted)", padding: 24, textAlign: "center" }}>
-                        当前采样稳定，未检测到异常飙升窗口
+                        当前采样稳定，暂无可整合的分片与异常窗口
                       </div>
                     )}
                   </section>
@@ -1011,6 +1137,7 @@ export default function App() {
                         title="按时间分片查看火焰图"
                       >
                         <option value="latest">最新时间分片 (latest)</option>
+                        <option value="all">整合全部分片 (all)</option>
                         {sliceData.slices.map((sl) => (
                           <option key={sl.id} value={sl.id}>
                             分片 #{sl.sliceIndex} · {formatTime(sl.startTime)}~{formatTime(sl.endTime)} ({sl.sampleCount}样)

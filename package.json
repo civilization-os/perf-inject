@@ -1,6 +1,6 @@
 {
   "name": "perf-inject",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "面向超长周期性能诊断的 eBPF 热注入、健康度看护、火焰图看板与 AI MCP 平台",
   "author": "civilization-os contributors",
   "license": "MIT",

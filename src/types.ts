@@ -257,6 +257,18 @@ export interface TargetMetricPoint {
 
 export type AttributionVerdict = "code_anomaly" | "business_scaling" | "mixed";
 
+export type ConclusionSource = "ai" | "auto" | "pending";
+
+export interface AiConclusionPayload {
+  verdict: AttributionVerdict;
+  confidence: number;
+  summary: string;
+  diagnosis: string[];
+  recommendations?: string[];
+  author?: string;
+  updatedAt: number;
+}
+
 export interface SpikeWindow {
   id: string;
   hostId: string;
@@ -272,6 +284,8 @@ export interface SpikeWindow {
   verdict?: AttributionVerdict;
   skewScore?: number;
   summary?: string;
+  conclusionSource?: ConclusionSource;
+  aiConclusion?: AiConclusionPayload;
 }
 
 export interface ProfileDiffEntry {
@@ -292,6 +306,34 @@ export interface SpikeAnalysisReport {
   topRegressions: ProfileDiffEntry[];
   topHotCallstacks: FoldedStackEntry[];
   diagnosis: string[];
+  recommendations?: string[];
+  conclusionSource: ConclusionSource;
+  aiConclusion?: AiConclusionPayload;
+}
+
+export interface ConsolidatedAnalysisReport {
+  hostId: string;
+  sessionId?: string;
+  sliceIds: string[];
+  sliceCount: number;
+  startTime: number;
+  endTime: number;
+  totalSamples: number;
+  cpuAvg: number;
+  cpuPeak: number;
+  memAvgMb: number;
+  memPeakMb: number;
+  spikeCount: number;
+  topFunctions: TopFunctionStat[];
+  topHotCallstacks: FoldedStackEntry[];
+  conclusionSource: ConclusionSource;
+  verdict?: AttributionVerdict;
+  confidence?: number;
+  summary: string;
+  diagnosis: string[];
+  recommendations?: string[];
+  author?: string;
+  updatedAt?: number;
 }
 
 export interface BridgeIngestPayload {

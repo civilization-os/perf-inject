@@ -7,8 +7,9 @@ import { WebSocket, WebSocketServer } from "ws";
 import type { PerfInjectContext } from "./runtime.js";
 import { executePerfTool, PERF_RESOURCES, PERF_TOOL_DEFINITIONS, readPerfResource } from "./mcp.js";
 import { PRESET_AGENT_SOURCES } from "./bundles/bundleManager.js";
-import { loadAppSettings, saveAppSettings, type ProxySettings } from "./settingsStore.js";
+import { loadAppSettings, saveAppSettings, type ProxySettings, type UiPreferences } from "./settingsStore.js";
 import type {
+  AttributionVerdict,
   AutoScriptRule,
   BridgeIngestPayload,
   EnvironmentTier,
@@ -241,6 +242,14 @@ async function handleApiRequest(
     return;
   }
 
+  if (method === "POST" && pathname === "/api/settings/ui") {
+    const ui = await readJsonBody<Partial<UiPreferences>>(req);
+    const current = loadAppSettings();
+    const saved = saveAppSettings({ ...current, ui: { ...(current.ui ?? {}), ...ui } });
+    sendJson(res, 200, { settings: saved });
+    return;
+  }
+
   if (method === "POST" && pathname === "/api/settings/proxy/test") {
     const body = await readJsonBody<{ proxy?: ProxySettings; targetUrl?: string }>(req);
     const proxy = body.proxy ?? loadAppSettings().proxy;
@@ -421,11 +430,13 @@ async function handleApiRequest(
     const hostId = url.searchParams.get("hostId") ?? undefined;
     const sessionId = url.searchParams.get("sessionId") ?? undefined;
     const sliceId = url.searchParams.get("sliceId") ?? undefined;
+    const sliceIdsRaw = url.searchParams.get("sliceIds");
+    const sliceIds = sliceIdsRaw ? sliceIdsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
     const pidRaw = url.searchParams.get("pid");
     const pid = pidRaw ? Number(pidRaw) : undefined;
     const limit = Number(url.searchParams.get("limit") || "180");
     sendJson(res, 200, {
-      metrics: ctx.targetMonitor.getMetrics({ hostId, sessionId, sliceId, pid, limit }),
+      metrics: ctx.targetMonitor.getMetrics({ hostId, sessionId, sliceId, sliceIds, pid, limit }),
     });
     return;
   }
@@ -444,15 +455,47 @@ async function handleApiRequest(
     return;
   }
 
+  if (method === "GET" && pathname === "/api/analysis/consolidated") {
+    const hostId = url.searchParams.get("hostId") || "";
+    const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    const sliceIdsRaw = url.searchParams.get("sliceIds");
+    const sliceIds = sliceIdsRaw ? sliceIdsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    sendJson(res, 200, {
+      report: ctx.targetMonitor.getConsolidatedAnalysis({ hostId, sessionId, sliceIds }),
+    });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/analysis/ai-conclusion") {
+    const body = await readJsonBody<{
+      spikeWindowId?: string;
+      hostId?: string;
+      sessionId?: string;
+      sliceIds?: string[];
+      verdict: AttributionVerdict;
+      confidence?: number;
+      summary: string;
+      diagnosis?: string[];
+      recommendations?: string[];
+      author?: string;
+    }>(req);
+    const result = ctx.targetMonitor.submitAiConclusion(body);
+    ctx.bridge.emit("ingested", { aiConclusion: result });
+    sendJson(res, 200, result);
+    return;
+  }
+
   if (method === "GET" && pathname === "/api/flamegraph") {
     const hostId = url.searchParams.get("hostId") ?? undefined;
     const sessionId = url.searchParams.get("sessionId") ?? undefined;
     const sliceId = url.searchParams.get("sliceId") ?? undefined;
+    const sliceIdsRaw = url.searchParams.get("sliceIds");
+    const sliceIds = sliceIdsRaw ? sliceIdsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
     const pidRaw = url.searchParams.get("pid");
     const pid = pidRaw ? Number(pidRaw) : undefined;
     const spikeWindowId = url.searchParams.get("spikeWindowId") ?? undefined;
     const mode = (url.searchParams.get("mode") as "normal" | "diff" | null) ?? "normal";
-    const flame = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, pid, spikeWindowId, mode });
+    const flame = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, sliceIds, pid, spikeWindowId, mode });
     sendJson(res, 200, flame);
     return;
   }

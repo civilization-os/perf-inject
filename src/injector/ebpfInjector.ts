@@ -18,7 +18,14 @@ import type {
 } from "../types.js";
 import { detectProcessLanguage } from "./languageDetector.js";
 import { BundleManager } from "../bundles/bundleManager.js";
-import { loadPersistedHosts, savePersistedHosts } from "../settingsStore.js";
+import {
+  loadPersistedAutoRules,
+  loadPersistedHosts,
+  loadPersistedSessions,
+  savePersistedAutoRules,
+  savePersistedHosts,
+  savePersistedSessions,
+} from "../settingsStore.js";
 
 /**
  * eBPF 注入器：
@@ -45,6 +52,12 @@ export class EbpfInjector {
     this.bundleManager = new BundleManager(this.bundlesDir);
     for (const h of loadPersistedHosts()) {
       this.hosts.set(h.id, h);
+    }
+    for (const r of loadPersistedAutoRules()) {
+      this.autoRules.set(r.id, r);
+    }
+    for (const s of loadPersistedSessions()) {
+      this.sessions.set(s.id, s);
     }
   }
 
@@ -164,6 +177,7 @@ export class EbpfInjector {
 
   public upsertAutoRule(rule: AutoScriptRule): AutoScriptRule {
     this.autoRules.set(rule.id, rule);
+    savePersistedAutoRules(this.listAutoRules());
     return rule;
   }
 
@@ -808,6 +822,7 @@ export class EbpfInjector {
     }
 
     this.sessions.set(session.id, session);
+    savePersistedSessions(this.listSessions());
     return session;
   }
 
@@ -1054,6 +1069,7 @@ export class EbpfInjector {
 
     session.status = "stopped";
     session.stoppedAt = Date.now();
+    savePersistedSessions(this.listSessions());
     return session;
   }
 
@@ -1092,11 +1108,13 @@ export class EbpfInjector {
     if (status === "stopped" || status === "tripped") {
       session.stoppedAt = Date.now();
     }
+    savePersistedSessions(this.listSessions());
   }
 
   public clearSessions(onlySimulated = false) {
     if (!onlySimulated) {
       this.sessions.clear();
+      savePersistedSessions([]);
       return;
     }
     for (const [id, session] of this.sessions.entries()) {
@@ -1105,6 +1123,7 @@ export class EbpfInjector {
         this.sessions.delete(id);
       }
     }
+    savePersistedSessions(this.listSessions());
   }
 
   public listBundles(): string[] {

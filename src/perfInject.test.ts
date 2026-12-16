@@ -4,6 +4,7 @@ import path from "node:path";
 import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { createPerfInjectContext } from "./runtime.js";
+import { loadAppSettings, saveAppSettings } from "./settingsStore.js";
 import { detectProcessLanguage } from "./injector/languageDetector.js";
 import { parsePprofBuffer } from "./profiler/pprofParser.js";
 import { startPerfHttpServer } from "./server.js";
@@ -76,6 +77,8 @@ function buildMinimalGzippedPprof(): Buffer {
 }
 
 const tmpSliceDirs: string[] = [];
+const tmpDataDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-inject-test-data-"));
+process.env.PERF_INJECT_DATA_DIR = tmpDataDir;
 
 function createTestContext() {
   const sliceDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-inject-test-slices-"));
@@ -87,6 +90,7 @@ afterAll(() => {
   for (const dir of tmpSliceDirs) {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  fs.rmSync(tmpDataDir, { recursive: true, force: true });
 });
 
 describe("PerfInject Core", () => {
@@ -368,5 +372,105 @@ describe("PerfInject Core", () => {
     const reloadedCtx = createPerfInjectContext(undefined, sliceDir);
     const reloadedSlices = reloadedCtx.targetMonitor.listTimeSlices({ hostId: "prod-order-01", sessionId: session.id });
     expect(reloadedSlices.total).toBe(3);
+
+    // 跨分片整合分析（sliceId = "all"）应合并所有 3 个分片的指标与调用栈
+    const allFlame = reloadedCtx.targetMonitor.getFlameGraph({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      sliceId: "all",
+      mode: "normal",
+    });
+    expect(allFlame.activeSliceId).toBe("all");
+    expect(allFlame.sampleCount).toBe(85); // 15 + 45 + 25
+    expect(allFlame.topFunctions.some((f) => f.functionName.includes("HotLoop"))).toBe(true);
+    expect(allFlame.topFunctions.some((f) => f.functionName.includes("Flush"))).toBe(true);
+
+    const consBefore = reloadedCtx.targetMonitor.getConsolidatedAnalysis({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+    });
+    expect(consBefore.sliceCount).toBe(3);
+    expect(consBefore.cpuPeak).toBe(48);
+    expect(consBefore.conclusionSource).toBe("pending");
+  });
+
+  it("支持 AI MCP 回写飙升与整合结论（AI 已回写时锁定展示且不再自动覆盖）", async () => {
+    const sliceDir = fs.mkdtempSync(path.join(os.tmpdir(), "perf-inject-ai-writeback-"));
+    tmpSliceDirs.push(sliceDir);
+    const ctx = createPerfInjectContext(undefined, sliceDir);
+
+    const sim = await ctx.bridge.simulateTenHourScenario({
+      hostId: "prod-order-01",
+      scenario: "code_anomaly",
+    });
+    const spikeId = sim.spikes[0].id;
+
+    // AI 回写前：仅展示低优先级规则初判
+    const autoBefore = ctx.targetMonitor.analyzeSpikeWindow(spikeId);
+    expect(autoBefore.conclusionSource).toBe("auto");
+
+    // AI 通过 MCP 回写后：锁定 AI 结论，不再走自动规则生成
+    ctx.targetMonitor.submitAiConclusion({
+      spikeWindowId: spikeId,
+      verdict: "code_anomaly",
+      confidence: 0.97,
+      summary: "AI确认为正则回溯热点：order/Matcher.Backtrack 锁竞争导致 CPU 飙升",
+      diagnosis: [
+        "核对源码发现 BatchValidate 使用了未编译的回溯正则。",
+        "热点函数集中占用 >70% 自耗时，非流量等比放大。",
+      ],
+      recommendations: ["预编译 regexp.MustCompile 并限制最大输入长度"],
+      author: "Antigravity-AI",
+    });
+
+    const afterAi = ctx.targetMonitor.analyzeSpikeWindow(spikeId);
+    expect(afterAi.conclusionSource).toBe("ai");
+    expect(afterAi.confidence).toBe(0.97);
+    expect(afterAi.spikeWindow.summary).toContain("AI确认为正则回溯热点");
+    expect(afterAi.recommendations?.[0]).toContain("regexp.MustCompile");
+
+    // 同时测试整合分析的 AI 回写及跨重启持久化
+    ctx.targetMonitor.submitAiConclusion({
+      hostId: "prod-order-01",
+      sessionId: sim.sessionId,
+      verdict: "code_anomaly",
+      summary: "10小时整合判定：前7小时平稳，第7~9.5小时为局部代码热路径问题",
+      author: "Antigravity-AI",
+    });
+    const reloaded = createPerfInjectContext(undefined, sliceDir);
+    const consAfter = reloaded.targetMonitor.getConsolidatedAnalysis({
+      hostId: "prod-order-01",
+      sessionId: sim.sessionId,
+    });
+    expect(consAfter.conclusionSource).toBe("ai");
+    expect(consAfter.summary).toContain("10小时整合判定");
+    expect(reloaded.targetMonitor.analyzeSpikeWindow(spikeId).conclusionSource).toBe("ai");
+  });
+
+  it("更新/重启时配置（主题偏好、分片默认参数、自动规则、历史会话）原子持久化不丢失", async () => {
+    saveAppSettings({
+      proxy: { mode: "fixed", url: "http://127.0.0.1:7890", bypassRules: "localhost", username: "", password: "" },
+      ui: { theme: "daylight", reportIntervalSec: 15, sliceDurationSec: 600, flameMode: "normal", selectedHostId: "host-a" },
+    });
+    const loaded = loadAppSettings();
+    expect(loaded.proxy.url).toBe("http://127.0.0.1:7890");
+    expect(loaded.ui?.theme).toBe("daylight");
+    expect(loaded.ui?.sliceDurationSec).toBe(600);
+
+    const ctx1 = createTestContext();
+    ctx1.injector.upsertAutoRule({
+      id: "rule-cpu-85",
+      name: "CPU>85自动采集",
+      hostId: "host-a",
+      enabled: true,
+      cpuThresholdPercent: 85,
+      sustainSeconds: 30,
+      sampleRateHz: 19,
+      durationMinutes: 15,
+      targetPattern: "java",
+    });
+
+    const ctx2 = createTestContext();
+    expect(ctx2.injector.listAutoRules().some((r) => r.id === "rule-cpu-85")).toBe(true);
   });
 });

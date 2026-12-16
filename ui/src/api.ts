@@ -24,9 +24,18 @@ export interface ProxySettings {
   password: string;
 }
 
+export interface UiPreferences {
+  theme: "ocean" | "midnight" | "daylight";
+  reportIntervalSec: number;
+  sliceDurationSec: number;
+  flameMode: "normal" | "diff";
+  selectedHostId?: string;
+}
+
 export interface PersistedAppSettings {
   proxy: ProxySettings;
   healthPolicy?: Partial<HealthGuardPolicy>;
+  ui?: Partial<UiPreferences>;
 }
 
 export interface BundleInfo {
@@ -213,6 +222,16 @@ export interface SpikeWindow {
   verdict?: "code_anomaly" | "business_scaling" | "mixed";
   skewScore?: number;
   summary?: string;
+  conclusionSource?: "ai" | "auto" | "pending";
+  aiConclusion?: {
+    verdict: "code_anomaly" | "business_scaling" | "mixed";
+    confidence: number;
+    summary: string;
+    diagnosis: string[];
+    recommendations?: string[];
+    author?: string;
+    updatedAt: number;
+  };
 }
 
 export interface SpikeAnalysisReport {
@@ -231,6 +250,42 @@ export interface SpikeAnalysisReport {
   }>;
   topHotCallstacks: Array<{ stack: string; value: number }>;
   diagnosis: string[];
+  recommendations?: string[];
+  conclusionSource?: "ai" | "auto" | "pending";
+  aiConclusion?: {
+    verdict: "code_anomaly" | "business_scaling" | "mixed";
+    confidence: number;
+    summary: string;
+    diagnosis: string[];
+    recommendations?: string[];
+    author?: string;
+    updatedAt: number;
+  };
+}
+
+export interface ConsolidatedAnalysisReport {
+  hostId: string;
+  sessionId?: string;
+  sliceIds: string[];
+  sliceCount: number;
+  startTime: number;
+  endTime: number;
+  totalSamples: number;
+  cpuAvg: number;
+  cpuPeak: number;
+  memAvgMb: number;
+  memPeakMb: number;
+  spikeCount: number;
+  topFunctions: TopFunctionStat[];
+  topHotCallstacks: Array<{ stack: string; value: number }>;
+  conclusionSource: "ai" | "auto" | "pending";
+  verdict?: "code_anomaly" | "business_scaling" | "mixed";
+  confidence?: number;
+  summary: string;
+  diagnosis: string[];
+  recommendations?: string[];
+  author?: string;
+  updatedAt?: number;
 }
 
 export interface FlameNode {
@@ -321,6 +376,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify(proxy),
     }),
+  saveUiSettings: (ui: Partial<UiPreferences>) =>
+    request<{ settings: PersistedAppSettings }>("/api/settings/ui", {
+      method: "POST",
+      body: JSON.stringify(ui),
+    }),
   testProxy: (proxy: ProxySettings) =>
     request<{ ok: boolean; latencyMs?: number; statusCode?: number; error?: string }>("/api/settings/proxy/test", {
       method: "POST",
@@ -392,29 +452,46 @@ export const api = {
       `/api/slices?${q.toString()}`
     );
   },
-  getMetrics: (params: { hostId: string; sessionId?: string; sliceId?: string; limit?: number }) => {
+  getMetrics: (params: { hostId: string; sessionId?: string; sliceId?: string; sliceIds?: string[]; limit?: number }) => {
     const q = new URLSearchParams({
       hostId: params.hostId,
       limit: String(params.limit ?? 180),
     });
     if (params.sessionId) q.set("sessionId", params.sessionId);
     if (params.sliceId) q.set("sliceId", params.sliceId);
+    if (params.sliceIds && params.sliceIds.length > 0) q.set("sliceIds", params.sliceIds.join(","));
     return request<{ metrics: TargetMetricPoint[] }>(`/api/metrics?${q.toString()}`);
   },
   getSpikes: (hostId: string) =>
     request<{ spikes: SpikeWindow[] }>(`/api/spikes?hostId=${encodeURIComponent(hostId)}`),
   analyzeSpike: (spikeId: string) =>
     request<{ report: SpikeAnalysisReport }>(`/api/spikes/${encodeURIComponent(spikeId)}/analyze`),
+  getConsolidatedAnalysis: (params: { hostId: string; sessionId?: string; sliceIds?: string[] }) => {
+    const q = new URLSearchParams({ hostId: params.hostId });
+    if (params.sessionId) q.set("sessionId", params.sessionId);
+    if (params.sliceIds && params.sliceIds.length > 0) q.set("sliceIds", params.sliceIds.join(","));
+    return request<{ report: ConsolidatedAnalysisReport }>(`/api/analysis/consolidated?${q.toString()}`);
+  },
+  submitAiConclusion: (payload: Record<string, unknown>) =>
+    request<{ target: "spike" | "consolidated"; report: SpikeAnalysisReport | ConsolidatedAnalysisReport }>(
+      "/api/analysis/ai-conclusion",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      }
+    ),
   getFlameGraph: (params: {
     hostId: string;
     sessionId?: string;
     sliceId?: string;
+    sliceIds?: string[];
     spikeWindowId?: string;
     mode: "normal" | "diff";
   }) => {
     const q = new URLSearchParams({ hostId: params.hostId, mode: params.mode });
     if (params.sessionId) q.set("sessionId", params.sessionId);
     if (params.sliceId) q.set("sliceId", params.sliceId);
+    if (params.sliceIds && params.sliceIds.length > 0) q.set("sliceIds", params.sliceIds.join(","));
     if (params.spikeWindowId) q.set("spikeWindowId", params.spikeWindowId);
     return request<{ tree: FlameNode; topFunctions: TopFunctionStat[]; sampleCount: number; activeSliceId?: string }>(
       `/api/flamegraph?${q.toString()}`

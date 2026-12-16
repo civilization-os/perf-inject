@@ -10,7 +10,8 @@ export interface DesktopRuntimeState {
 }
 
 export function getRuntimeDir(): string {
-  return path.join(os.homedir(), ".perf-inject");
+  const override = process.env.PERF_INJECT_DATA_DIR?.trim();
+  return override || path.join(os.homedir(), ".perf-inject");
 }
 
 export function getRuntimeFilePath(): string {

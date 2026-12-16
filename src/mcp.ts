@@ -9,6 +9,7 @@ import {
   ReadResourceRequestSchema,
 } from "@modelcontextprotocol/sdk/types.js";
 import type { PerfInjectContext } from "./runtime.js";
+import type { AttributionVerdict } from "./types.js";
 
 export const PERF_TOOL_DEFINITIONS = [
   {
@@ -114,13 +115,46 @@ export const PERF_TOOL_DEFINITIONS = [
   },
   {
     name: "perf_analyze_spike",
-    description: "对指定异常飙升窗口执行 Baseline vs Spike 调用栈 Diff 对比，输出究竟是“代码热点畸变”还是“业务正常放大”的归因结论",
+    description: "获取指定异常飙升窗口的量化指标、调用栈变化（Top regressions）及归因状态；若 AI 已回写结论则直接返回 AI 结论",
     inputSchema: {
       type: "object",
       properties: {
         spikeWindowId: { type: "string", description: "异常窗口 ID（如 spk_xxx）" },
       },
       required: ["spikeWindowId"],
+    },
+  },
+  {
+    name: "perf_get_consolidated_analysis",
+    description: "跨时间分片整合分析：聚合多个本地时间分片的 CPU/内存趋势、合并调用栈 Top 热点与 AI 整合结论",
+    inputSchema: {
+      type: "object",
+      properties: {
+        hostId: { type: "string", description: "目标主机 ID" },
+        sessionId: { type: "string", description: "可选，限定注入会话 ID" },
+        sliceIds: { type: "array", items: { type: "string" }, description: "可选，限定整合的指定时间分片 ID 列表；不传则整合全部" },
+      },
+      required: ["hostId"],
+    },
+  },
+  {
+    name: "perf_submit_ai_conclusion",
+    description: "由 AI 将源码结合调用栈的分析结论回写到 PerfInject 看板；AI 回写后优先级高于规则初判，系统将锁定展示 AI 结论且不再自动覆盖生成",
+    inputSchema: {
+      type: "object",
+      properties: {
+        spikeWindowId: { type: "string", description: "异常飙升窗口 ID（用于回写单个飙升窗口归因；与 hostId 二选一）" },
+        hostId: { type: "string", description: "主机 ID（用于回写跨分片整合分析结论）" },
+        sessionId: { type: "string", description: "可选，整合分析对应的注入会话 ID" },
+        sliceIds: { type: "array", items: { type: "string" }, description: "可选，参与此次整合分析的时间分片 ID 列表" },
+        verdict: { type: "string", enum: ["code_anomaly", "business_scaling", "mixed"], description: "归因判定结论" },
+        confidence: { type: "number", description: "置信度 0~1（默认 0.92）" },
+        summary: { type: "string", description: "一句话核心归因结论" },
+        diagnosis: { type: "array", items: { type: "string" }, description: "详细分点诊断依据" },
+        recommendations: { type: "array", items: { type: "string" }, description: "可选，优化与排查建议列表" },
+        author: { type: "string", description: "可选，回写模型/Agent 标识" },
+      },
+      required: ["verdict", "summary"],
     },
   },
   {
@@ -138,13 +172,14 @@ export const PERF_TOOL_DEFINITIONS = [
   },
   {
     name: "perf_get_flamegraph_summary",
-    description: "按「注入会话 + 时间分片(sliceId 或 latest)」或异常窗口获取剪枝后的 Top-N 热点函数与调用栈摘要",
+    description: "按「注入会话 + 时间分片(sliceId / 'latest' / 'all' 整合)」或异常窗口获取剪枝后的 Top-N 热点函数与调用栈摘要",
     inputSchema: {
       type: "object",
       properties: {
         hostId: { type: "string" },
         sessionId: { type: "string", description: "可选，限定注入会话 ID" },
-        sliceId: { type: "string", description: "可选，指定时间分片 ID 或 'latest'" },
+        sliceId: { type: "string", description: "可选，指定时间分片 ID、'latest'（最新单片）或 'all'（跨分片整合）" },
+        sliceIds: { type: "array", items: { type: "string" }, description: "可选，整合指定的多个时间分片 ID" },
         pid: { type: "number" },
         spikeWindowId: { type: "string" },
         mode: { type: "string", enum: ["normal", "diff"] },
@@ -316,6 +351,33 @@ export async function executePerfTool(
         const spikeWindowId = requireStr(args.spikeWindowId, "spikeWindowId");
         return okJson(ctx.targetMonitor.analyzeSpikeWindow(spikeWindowId));
       }
+      case "perf_get_consolidated_analysis": {
+        const hostId = requireStr(args.hostId, "hostId");
+        const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
+        const sliceIds = Array.isArray(args.sliceIds) ? args.sliceIds.map(String) : undefined;
+        return okJson(ctx.targetMonitor.getConsolidatedAnalysis({ hostId, sessionId, sliceIds }));
+      }
+      case "perf_submit_ai_conclusion": {
+        const verdict = requireStr(args.verdict, "verdict") as AttributionVerdict;
+        if (!["code_anomaly", "business_scaling", "mixed"].includes(verdict)) {
+          throw new McpError(ErrorCode.InvalidParams, "verdict 必须为 code_anomaly | business_scaling | mixed");
+        }
+        const summary = requireStr(args.summary, "summary");
+        const result = ctx.targetMonitor.submitAiConclusion({
+          spikeWindowId: typeof args.spikeWindowId === "string" ? args.spikeWindowId : undefined,
+          hostId: typeof args.hostId === "string" ? args.hostId : undefined,
+          sessionId: typeof args.sessionId === "string" ? args.sessionId : undefined,
+          sliceIds: Array.isArray(args.sliceIds) ? args.sliceIds.map(String) : undefined,
+          verdict,
+          confidence: typeof args.confidence === "number" ? args.confidence : undefined,
+          summary,
+          diagnosis: Array.isArray(args.diagnosis) ? args.diagnosis.map(String) : undefined,
+          recommendations: Array.isArray(args.recommendations) ? args.recommendations.map(String) : undefined,
+          author: typeof args.author === "string" ? args.author : undefined,
+        });
+        ctx.bridge.emit("ingested", { aiConclusion: result });
+        return okJson(result);
+      }
       case "perf_list_time_slices": {
         const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
         const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
@@ -327,10 +389,11 @@ export async function executePerfTool(
         const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
         const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
         const sliceId = typeof args.sliceId === "string" ? args.sliceId : undefined;
+        const sliceIds = Array.isArray(args.sliceIds) ? args.sliceIds.map(String) : undefined;
         const pid = typeof args.pid === "number" ? args.pid : undefined;
         const spikeWindowId = typeof args.spikeWindowId === "string" ? args.spikeWindowId : undefined;
         const mode = args.mode === "diff" ? "diff" : "normal";
-        const res = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, pid, spikeWindowId, mode });
+        const res = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, sliceIds, pid, spikeWindowId, mode });
         return okJson({
           activeSliceId: res.activeSliceId,
           sampleCount: res.sampleCount,
@@ -387,7 +450,7 @@ export async function executePerfTool(
 
 export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () => string): Server {
   const server = new Server(
-    { name: "perf-inject", version: "1.0.3" },
+    { name: "perf-inject", version: "1.0.4" },
     { capabilities: { tools: {}, resources: {} } }
   );
 
