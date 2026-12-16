@@ -350,6 +350,7 @@ describe("PerfInject Core", () => {
     expect(page1.totalPages).toBe(2);
     expect(page1.slices.length).toBe(2);
     expect(page1.slices[0].sliceIndex).toBe(3);
+    expect(page1.sessions.some((s) => s.sessionId === session.id && s.sliceCount === 3)).toBe(true);
     const page2 = ctx.targetMonitor.listTimeSlices({ hostId: "prod-order-01", sessionId: session.id, page: 2, pageSize: 2 });
     expect(page2.slices.length).toBe(1);
     expect(page2.slices[0].sliceIndex).toBe(1);

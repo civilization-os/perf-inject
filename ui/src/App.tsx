@@ -45,6 +45,7 @@ import {
   type OperationLogEntry,
   type PreflightReport,
   type PrivilegeMode,
+  type SliceSessionSummary,
   type SpikeAnalysisReport,
   type SpikeWindow,
   type SystemInfo,
@@ -97,6 +98,7 @@ export default function App() {
   const [selectedSessionFilter, setSelectedSessionFilter] = useState<string>("");
   const [selectedSliceId, setSelectedSliceId] = useState<string>("latest");
   const [slicePage, setSlicePage] = useState<number>(1);
+  const [sliceSessions, setSliceSessions] = useState<SliceSessionSummary[]>([]);
   const [sliceData, setSliceData] = useState<{
     slices: TimeSliceSummary[];
     total: number;
@@ -149,17 +151,19 @@ export default function App() {
       setSelectedHostId(validHostId);
     }
 
-    const [sRes, rRes, hgRes, spRes, sysRes, logRes] = await Promise.all([
+    const [sRes, rRes, hgRes, spRes, sysRes, logRes, slMeta] = await Promise.all([
       api.getSessions(),
       api.getAutoRules(),
       api.getHealthGuard(),
       validHostId ? api.getSpikes(validHostId) : Promise.resolve({ spikes: [] }),
       api.getSystemInfo(),
       api.getOpLogs(validHostId || undefined),
+      validHostId ? api.getSlices({ hostId: validHostId, page: 1, pageSize: 1 }) : Promise.resolve({ slices: [], sessions: [], total: 0, page: 1, pageSize: 1, totalPages: 1 }),
     ]);
 
     setHosts(hRes.hosts);
     setSessions(sRes.sessions);
+    setSliceSessions(slMeta.sessions ?? []);
     setAutoRules(rRes.rules);
     setPolicy(hgRes.policy);
     setHealthSnapshots(hgRes.snapshots);
@@ -183,7 +187,7 @@ export default function App() {
       setSelectedHostId(validHostId);
     }
 
-    const [cRes, sRes, rRes, hgRes, spRes, sysRes, logRes] = await Promise.all([
+    const [cRes, sRes, rRes, hgRes, spRes, sysRes, logRes, slMeta] = await Promise.all([
       validHostId ? api.getContainers(validHostId) : Promise.resolve({ containers: [] }),
       api.getSessions(),
       api.getAutoRules(),
@@ -191,6 +195,7 @@ export default function App() {
       validHostId ? api.getSpikes(validHostId) : Promise.resolve({ spikes: [] }),
       api.getSystemInfo(),
       api.getOpLogs(validHostId || undefined),
+      validHostId ? api.getSlices({ hostId: validHostId, page: 1, pageSize: 1 }) : Promise.resolve({ slices: [], sessions: [], total: 0, page: 1, pageSize: 1, totalPages: 1 }),
     ]);
 
     setHosts(hRes.hosts);
@@ -199,6 +204,7 @@ export default function App() {
       setExpandedContainers((prev) => ({ [cRes.containers[0].id]: true, ...prev }));
     }
     setSessions(sRes.sessions);
+    setSliceSessions(slMeta.sessions ?? []);
     setAutoRules(rRes.rules);
     setPolicy(hgRes.policy);
     setHealthSnapshots(hgRes.snapshots);
@@ -249,6 +255,102 @@ export default function App() {
     void refreshHostData(selectedHostId);
   }, [selectedHostId, refreshHostData]);
 
+  const activeHost = hosts.find((h) => h.id === selectedHostId) ?? null;
+  const sessionsForHost = useMemo(
+    () => (activeHost ? sessions.filter((s) => s.hostId === activeHost.id) : []),
+    [activeHost, sessions]
+  );
+  const activeSessionsForHost = useMemo(
+    () => sessionsForHost.filter((s) => s.status === "running" || s.status === "throttled"),
+    [sessionsForHost]
+  );
+  const sortedSessionsForHost = useMemo(() => {
+    return [...sessionsForHost].sort((a, b) => {
+      const aActive = a.status === "running" || a.status === "throttled" ? 1 : 0;
+      const bActive = b.status === "running" || b.status === "throttled" ? 1 : 0;
+      if (aActive !== bActive) return bActive - aActive;
+      return b.startedAt - a.startedAt;
+    });
+  }, [sessionsForHost]);
+
+  const monitorSessions = useMemo(() => {
+    if (!activeHost) return [];
+    const byId = new Map<
+      string,
+      {
+        id: string;
+        status: "running" | "throttled" | "tripped" | "stopped";
+        isActive: boolean;
+        label: string;
+        language?: string;
+        sliceCount: number;
+        sampleCount: number;
+        sortTs: number;
+        inInjector: boolean;
+      }
+    >();
+
+    for (const sl of sliceSessions) {
+      byId.set(sl.sessionId, {
+        id: sl.sessionId,
+        status: "stopped",
+        isActive: false,
+        label: sl.processNames[0] || sl.sessionId,
+        sliceCount: sl.sliceCount,
+        sampleCount: sl.sampleCount,
+        sortTs: sl.endTime,
+        inInjector: false,
+      });
+    }
+
+    for (const s of sessionsForHost) {
+      const prev = byId.get(s.id);
+      const isActive = s.status === "running" || s.status === "throttled";
+      byId.set(s.id, {
+        id: s.id,
+        status: s.status,
+        isActive,
+        label: s.containerName || s.targetProcesses?.[0]?.comm || prev?.label || "host",
+        language: s.targetProcesses?.[0]?.language,
+        sliceCount: prev?.sliceCount ?? 0,
+        sampleCount: prev?.sampleCount ?? 0,
+        sortTs: Math.max(s.startedAt, prev?.sortTs ?? 0),
+        inInjector: true,
+      });
+    }
+
+    return Array.from(byId.values()).sort((a, b) => {
+      if (a.isActive !== b.isActive) return Number(b.isActive) - Number(a.isActive);
+      return b.sortTs - a.sortTs;
+    });
+  }, [activeHost, sessionsForHost, sliceSessions]);
+
+  const effectiveSessionId = useMemo(() => {
+    if (selectedSessionFilter && monitorSessions.some((s) => s.id === selectedSessionFilter)) {
+      return selectedSessionFilter;
+    }
+    return monitorSessions[0]?.id ?? "";
+  }, [selectedSessionFilter, monitorSessions]);
+
+  useEffect(() => {
+    if (effectiveSessionId && selectedSessionFilter !== effectiveSessionId) {
+      setSelectedSessionFilter(effectiveSessionId);
+    }
+  }, [effectiveSessionId, selectedSessionFilter]);
+
+  const currentMonitorSession = monitorSessions.find((s) => s.id === effectiveSessionId) ?? null;
+
+  // 严格按当前主机与当前选中会话匹配健康度快照与飙升窗口，绝不混合展示
+  const latestHealth = activeHost
+    ? (effectiveSessionId
+        ? healthSnapshots.find((h) => h.sessionId === effectiveSessionId) ?? null
+        : healthSnapshots.find((h) => h.hostId === activeHost.id) ?? null)
+    : null;
+  const visibleSpikes = useMemo(
+    () => (effectiveSessionId ? spikes.filter((sp) => sp.sessionId === effectiveSessionId) : spikes),
+    [spikes, effectiveSessionId]
+  );
+
   useEffect(() => {
     let cancelled = false;
     const loadTimeSlicedViews = async () => {
@@ -264,29 +366,30 @@ export default function App() {
       }
 
       try {
+        const activeSid = effectiveSessionId || undefined;
         const [slRes, mRes, fgRes, consRes] = await Promise.all([
           api.getSlices({
             hostId: selectedHostId,
-            sessionId: selectedSessionFilter || undefined,
+            sessionId: activeSid,
             page: slicePage,
             pageSize: 8,
           }),
           api.getMetrics({
             hostId: selectedHostId,
-            sessionId: selectedSessionFilter || undefined,
+            sessionId: activeSid,
             sliceId: selectedSliceId,
             limit: 180,
           }),
           api.getFlameGraph({
             hostId: selectedHostId,
-            sessionId: selectedSessionFilter || undefined,
+            sessionId: activeSid,
             sliceId: selectedSliceId,
             spikeWindowId: selectedSpikeId,
             mode: selectedSpikeId || selectedSliceId === "all" ? flameMode : "normal",
           }),
           api.getConsolidatedAnalysis({
             hostId: selectedHostId,
-            sessionId: selectedSessionFilter || undefined,
+            sessionId: activeSid,
           }),
         ]);
         if (cancelled) return;
@@ -318,7 +421,7 @@ export default function App() {
     };
   }, [
     selectedHostId,
-    selectedSessionFilter,
+    effectiveSessionId,
     selectedSliceId,
     slicePage,
     selectedSpikeId,
@@ -413,16 +516,6 @@ export default function App() {
     }
     return groups;
   }, [hosts]);
-
-  const activeHost = hosts.find((h) => h.id === selectedHostId) ?? null;
-  // 严格只匹配当前选中主机，绝不回退显示别的主机或虚假占位数字
-  const latestHealth = activeHost
-    ? healthSnapshots.find((h) => h.hostId === activeHost.id) ?? null
-    : null;
-  const sessionsForHost = activeHost
-    ? sessions.filter((s) => s.hostId === activeHost.id)
-    : [];
-  const activeSessionsForHost = sessionsForHost.filter((s) => s.status !== "stopped");
 
   const chartData = useMemo(
     () =>
@@ -870,7 +963,7 @@ export default function App() {
             </section>
 
             {/* 空状态引导或监控/容器视图 */}
-            {view === "monitor" && (!activeHost || (metrics.length === 0 && sliceData.total === 0)) && (
+            {view === "monitor" && (!activeHost || (metrics.length === 0 && sliceData.total === 0 && monitorSessions.length === 0)) && (
               <section className="card" style={{ padding: 24 }}>
                 <div style={{ maxWidth: 680 }}>
                   <div className="monitor-kicker">快速开始实机验证</div>
@@ -898,8 +991,74 @@ export default function App() {
               </section>
             )}
 
-            {view === "monitor" && activeHost && (metrics.length > 0 || sliceData.total > 0) && (
+            {view === "monitor" && activeHost && (metrics.length > 0 || sliceData.total > 0 || monitorSessions.length > 0) && (
               <>
+                {monitorSessions.length > 0 && (
+                  <section className="card" style={{ padding: "10px 14px" }}>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, flexWrap: "wrap" }}>
+                      <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+                        <span style={{ fontSize: 12, fontWeight: 600 }}>注入会话隔离：</span>
+                        <span className="pill green mono">活跃 {monitorSessions.filter((s) => s.isActive).length}</span>
+                        <span className="pill blue mono">历史停止 {monitorSessions.filter((s) => !s.isActive).length}</span>
+                        <div style={{ display: "flex", gap: 6, flexWrap: "wrap", marginLeft: 4 }}>
+                          {monitorSessions.map((ms) => (
+                            <button
+                              key={ms.id}
+                              className={`spike-chip ${ms.id === effectiveSessionId ? "active" : ""}`}
+                              onClick={() => {
+                                setSelectedSessionFilter(ms.id);
+                                setSelectedSliceId("latest");
+                                setSelectedSpikeId(undefined);
+                                setSlicePage(1);
+                              }}
+                              title={`${ms.id} · ${ms.label} · ${ms.sliceCount}片 / ${ms.sampleCount}样本`}
+                            >
+                              <span className={`dot ${ms.isActive ? "green" : "muted"}`} />
+                              <span className="mono">{ms.id}</span>
+                              <span>{ms.label}</span>
+                              {ms.language && <span className="mono" style={{ color: "var(--primary)" }}>{ms.language.toUpperCase()}</span>}
+                              <span className="mono" style={{ color: "var(--muted)" }}>
+                                {ms.isActive ? "运行中" : "已停止"} · {ms.sliceCount}片
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      {currentMonitorSession && currentMonitorSession.inInjector && (
+                        <div style={{ display: "inline-flex", gap: 6 }}>
+                          {currentMonitorSession.isActive ? (
+                            <button
+                              className="btn btn-danger"
+                              style={{ padding: "3px 10px", whiteSpace: "nowrap" }}
+                              onClick={() =>
+                                void runAction(`正在停止会话 ${currentMonitorSession.id}...`, async () => {
+                                  await api.stopInject(currentMonitorSession.id);
+                                  await syncTelemetry(selectedHostId);
+                                })
+                              }
+                            >
+                              <Square size={11} /> 停止此会话
+                            </button>
+                          ) : (
+                            <button
+                              className="btn btn-primary"
+                              style={{ padding: "3px 10px", whiteSpace: "nowrap" }}
+                              onClick={() =>
+                                void runAction(`正在重启会话 ${currentMonitorSession.id}...`, async () => {
+                                  await api.restartInject(currentMonitorSession.id, { reportIntervalSec, sliceDurationSec });
+                                  await syncTelemetry(selectedHostId);
+                                })
+                              }
+                            >
+                              <Play size={11} /> 重新启动
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </section>
+                )}
+
                 <div className="grid-2">
                   <section className="card">
                     <div className="card-title">
@@ -964,7 +1123,7 @@ export default function App() {
                     </div>
 
                     <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
-                      {spikes.map((sp) => (
+                      {visibleSpikes.map((sp) => (
                         <button
                           key={sp.id}
                           className={`spike-chip ${selectedSpikeId === sp.id ? "active" : ""}`}
@@ -1196,22 +1355,25 @@ export default function App() {
                     <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                       <select
                         className="input"
-                        style={{ width: "auto", minWidth: 150, padding: "4px 8px", fontSize: 12 }}
-                        value={selectedSessionFilter}
+                        style={{ width: "auto", minWidth: 185, padding: "4px 8px", fontSize: 12 }}
+                        value={effectiveSessionId}
                         onChange={(e) => {
                           setSelectedSessionFilter(e.target.value);
                           setSelectedSliceId("latest");
                           setSelectedSpikeId(undefined);
                           setSlicePage(1);
                         }}
-                        title="按注入会话筛选"
+                        title="按注入会话严格隔离"
                       >
-                        <option value="">全部注入会话</option>
-                        {sessionsForHost.map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.id} · {s.containerName || s.targetProcesses?.[0]?.comm || "host"}
-                          </option>
-                        ))}
+                        {monitorSessions.length === 0 ? (
+                          <option value="">暂无注入会话</option>
+                        ) : (
+                          monitorSessions.map((ms) => (
+                            <option key={ms.id} value={ms.id}>
+                              [{ms.isActive ? "活跃" : "已停"}] {ms.id} · {ms.label} ({ms.sliceCount}片)
+                            </option>
+                          ))
+                        )}
                       </select>
 
                       <select
@@ -1449,16 +1611,22 @@ export default function App() {
 
                   <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
                     <section className="card">
-                      <div className="card-title"><span>活跃注入会话</span></div>
-                      {sessions.length === 0 ? (
-                        <div style={{ color: "var(--muted)", padding: 18, textAlign: "center" }}>暂无运行中的采集会话</div>
+                      <div className="card-title">
+                        <span>注入会话管理</span>
+                        <div style={{ display: "inline-flex", gap: 6 }}>
+                          <span className="pill green mono">活跃 {activeSessionsForHost.length}</span>
+                          <span className="pill blue mono">已停 {sortedSessionsForHost.length - activeSessionsForHost.length}</span>
+                        </div>
+                      </div>
+                      {sortedSessionsForHost.length === 0 ? (
+                        <div style={{ color: "var(--muted)", padding: 18, textAlign: "center" }}>当前主机暂无注入会话</div>
                       ) : (
                         <table className="data-table">
                           <thead>
                             <tr><th>会话 / 目标语言</th><th>模式</th><th>状态</th><th>操作</th></tr>
                           </thead>
                           <tbody>
-                            {sessions.map((s) => (
+                            {sortedSessionsForHost.map((s) => (
                               <tr key={s.id}>
                                 <td>
                                   <div className="mono">{s.id}</div>

@@ -436,7 +436,7 @@ export async function executePerfTool(
 
 export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () => string): Server {
   const server = new Server(
-    { name: "perf-inject", version: "1.0.7" },
+    { name: "perf-inject", version: "1.0.8" },
     { capabilities: { tools: {}, resources: {} } }
   );
 

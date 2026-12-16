@@ -211,6 +211,7 @@ export interface TargetMetricPoint {
 export interface SpikeWindow {
   id: string;
   hostId: string;
+  sessionId?: string;
   pid: number;
   processName: string;
   startTime: number;
@@ -319,6 +320,16 @@ export interface TimeSliceSummary {
   memAvgMb: number;
   hasSpike: boolean;
   topFunction: string;
+}
+
+export interface SliceSessionSummary {
+  sessionId: string;
+  sliceCount: number;
+  sampleCount: number;
+  startTime: number;
+  endTime: number;
+  processNames: string[];
+  hasSpike: boolean;
 }
 
 export interface SystemInfo {
@@ -458,7 +469,14 @@ export const api = {
     if (params.sessionId) q.set("sessionId", params.sessionId);
     if (params.page) q.set("page", String(params.page));
     if (params.pageSize) q.set("pageSize", String(params.pageSize));
-    return request<{ slices: TimeSliceSummary[]; total: number; page: number; pageSize: number; totalPages: number }>(
+    return request<{
+      slices: TimeSliceSummary[];
+      sessions?: SliceSessionSummary[];
+      total: number;
+      page: number;
+      pageSize: number;
+      totalPages: number;
+    }>(
       `/api/slices?${q.toString()}`
     );
   },

@@ -364,16 +364,65 @@ export class TargetMonitor {
     pageSize?: number;
   }): {
     slices: TimeSliceSummary[];
+    sessions: Array<{
+      sessionId: string;
+      sliceCount: number;
+      sampleCount: number;
+      startTime: number;
+      endTime: number;
+      processNames: string[];
+      hasSpike: boolean;
+    }>;
     total: number;
     page: number;
     pageSize: number;
     totalPages: number;
   } {
-    let matched = this.sliceOrder
-      .map((id) => this.slicesById.get(id)?.summary)
-      .filter((s): s is TimeSliceSummary => Boolean(s));
+    const hostSlices = this.sliceOrder
+      .map((id) => this.slicesById.get(id))
+      .filter((s): s is PersistedSliceFile => Boolean(s))
+      .filter((s) => !filter?.hostId || s.summary.hostId === filter.hostId);
 
-    if (filter?.hostId) matched = matched.filter((s) => s.hostId === filter.hostId);
+    const sessionMap = new Map<
+      string,
+      {
+        sessionId: string;
+        sliceCount: number;
+        sampleCount: number;
+        startTime: number;
+        endTime: number;
+        processNames: string[];
+        hasSpike: boolean;
+      }
+    >();
+
+    for (const s of hostSlices) {
+      const sid = s.summary.sessionId;
+      const cur = sessionMap.get(sid) ?? {
+        sessionId: sid,
+        sliceCount: 0,
+        sampleCount: 0,
+        startTime: s.summary.startTime,
+        endTime: s.summary.endTime,
+        processNames: [],
+        hasSpike: false,
+      };
+      cur.sliceCount += 1;
+      cur.sampleCount += s.summary.sampleCount;
+      cur.startTime = Math.min(cur.startTime, s.summary.startTime);
+      cur.endTime = Math.max(cur.endTime, s.summary.endTime);
+      cur.hasSpike = cur.hasSpike || s.summary.hasSpike;
+      for (const m of s.metrics) {
+        if (m.processName && !cur.processNames.includes(m.processName)) {
+          cur.processNames.push(m.processName);
+        }
+      }
+      sessionMap.set(sid, cur);
+    }
+
+    const sessions = Array.from(sessionMap.values()).sort((a, b) => b.endTime - a.endTime);
+
+    let matched = hostSlices.map((s) => s.summary);
     if (filter?.sessionId) matched = matched.filter((s) => s.sessionId === filter.sessionId);
 
     // 按时间从新到旧排序（第 1 页即最新）
@@ -386,6 +435,7 @@ export class TargetMonitor {
     const start = (page - 1) * pageSize;
     return {
       slices: matched.slice(start, start + pageSize),
+      sessions,
       total,
       page,
       pageSize,
