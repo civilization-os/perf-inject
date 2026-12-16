@@ -360,6 +360,8 @@ export class TargetMonitor {
   public listTimeSlices(filter?: {
     hostId?: string;
     sessionId?: string;
+    startTime?: number;
+    endTime?: number;
     page?: number;
     pageSize?: number;
   }): {
@@ -424,6 +426,14 @@ export class TargetMonitor {
 
     let matched = hostSlices.map((s) => s.summary);
     if (filter?.sessionId) matched = matched.filter((s) => s.sessionId === filter.sessionId);
+    if (typeof filter?.startTime === "number" && Number.isFinite(filter.startTime)) {
+      const st = filter.startTime;
+      matched = matched.filter((s) => s.endTime >= st);
+    }
+    if (typeof filter?.endTime === "number" && Number.isFinite(filter.endTime)) {
+      const et = filter.endTime;
+      matched = matched.filter((s) => s.startTime <= et);
+    }
 
     // 按时间从新到旧排序（第 1 页即最新）
     matched.sort((a, b) => b.startTime - a.startTime);
@@ -458,39 +468,127 @@ export class TargetMonitor {
     return picked;
   }
 
+  private selectSlicesForQuery(params: {
+    hostId?: string;
+    sessionId?: string;
+    sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
+    pid?: number;
+  }): {
+    slices: PersistedSliceFile[];
+    rangePoints: TargetMetricPoint[];
+    rangeStacks: FoldedStackEntry[];
+    hasCustomRange: boolean;
+  } {
+    let slices = this.sliceOrder
+      .map((id) => this.slicesById.get(id))
+      .filter((s): s is PersistedSliceFile => Boolean(s));
+
+    if (params.hostId) slices = slices.filter((s) => s.summary.hostId === params.hostId);
+    if (params.sessionId) slices = slices.filter((s) => s.summary.sessionId === params.sessionId);
+    if (params.sliceIds && params.sliceIds.length > 0) {
+      const set = new Set(params.sliceIds);
+      slices = slices.filter((s) => set.has(s.summary.id));
+    }
+
+    const hasStart = typeof params.startTime === "number" && Number.isFinite(params.startTime);
+    const hasEnd = typeof params.endTime === "number" && Number.isFinite(params.endTime);
+    const hasCustomRange = hasStart || hasEnd;
+
+    if (!hasCustomRange) {
+      const rawPoints = slices.flatMap((s) => s.metrics);
+      const rangePoints = (
+        params.pid !== undefined ? rawPoints.filter((m) => m.pid === params.pid) : rawPoints
+      ).sort((a, b) => a.timestamp - b.timestamp);
+      const rangeStacks = mergeFoldedStacks(slices.map((s) => s.stacks));
+      return { slices, rangePoints, rangeStacks, hasCustomRange: false };
+    }
+
+    const startMs = hasStart ? (params.startTime as number) : Number.NEGATIVE_INFINITY;
+    const endMs = hasEnd ? (params.endTime as number) : Number.POSITIVE_INFINITY;
+
+    const overlapping: PersistedSliceFile[] = [];
+    const rangePoints: TargetMetricPoint[] = [];
+    const stackGroups: FoldedStackEntry[][] = [];
+
+    for (const sl of slices) {
+      if (sl.summary.endTime < startMs || sl.summary.startTime > endMs) continue;
+      const inBounds = sl.metrics.filter(
+        (m) =>
+          m.timestamp >= startMs &&
+          m.timestamp <= endMs &&
+          (params.pid === undefined || m.pid === params.pid)
+      );
+      if (inBounds.length === 0) continue;
+      overlapping.push(sl);
+      rangePoints.push(...inBounds);
+
+      const ratio = sl.metrics.length > 0 ? inBounds.length / sl.metrics.length : 1;
+      if (ratio >= 0.99 || sl.stacks.length === 0) {
+        stackGroups.push(sl.stacks);
+      } else {
+        stackGroups.push(
+          sl.stacks.map((st) => ({
+            stack: st.stack,
+            value: Math.max(1, Math.round(st.value * ratio)),
+          }))
+        );
+      }
+    }
+
+    rangePoints.sort((a, b) => a.timestamp - b.timestamp);
+    return {
+      slices: overlapping,
+      rangePoints,
+      rangeStacks: mergeFoldedStacks(stackGroups),
+      hasCustomRange: true,
+    };
+  }
+
   public getMetrics(filter?: {
     hostId?: string;
     sessionId?: string;
     sliceId?: string;
     sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
     pid?: number;
     limit?: number;
   }): TargetMetricPoint[] {
     const limit = filter?.limit ?? 180;
+    const hasStart = typeof filter?.startTime === "number" && Number.isFinite(filter.startTime);
+    const hasEnd = typeof filter?.endTime === "number" && Number.isFinite(filter.endTime);
+
+    if (filter?.sliceId === "range" || hasStart || hasEnd) {
+      const { rangePoints } = this.selectSlicesForQuery({
+        hostId: filter?.hostId,
+        sessionId: filter?.sessionId,
+        sliceIds: filter?.sliceIds,
+        startTime: filter?.startTime,
+        endTime: filter?.endTime,
+        pid: filter?.pid,
+      });
+      return this.downsampleMetrics(rangePoints, limit);
+    }
 
     if (filter?.sliceIds && filter.sliceIds.length > 0) {
-      const merged: TargetMetricPoint[] = [];
-      for (const sid of filter.sliceIds) {
-        const sl = this.slicesById.get(sid);
-        if (sl) merged.push(...sl.metrics);
-      }
-      const filtered = filter.pid !== undefined ? merged.filter((m) => m.pid === filter.pid) : merged;
-      filtered.sort((a, b) => a.timestamp - b.timestamp);
-      return this.downsampleMetrics(filtered, limit);
+      const { rangePoints } = this.selectSlicesForQuery({
+        hostId: filter.hostId,
+        sessionId: filter.sessionId,
+        sliceIds: filter.sliceIds,
+        pid: filter.pid,
+      });
+      return this.downsampleMetrics(rangePoints, limit);
     }
 
     if (filter?.sliceId === "all") {
-      const merged: TargetMetricPoint[] = [];
-      for (const id of this.sliceOrder) {
-        const sl = this.slicesById.get(id);
-        if (!sl) continue;
-        if (filter.hostId && sl.summary.hostId !== filter.hostId) continue;
-        if (filter.sessionId && sl.summary.sessionId !== filter.sessionId) continue;
-        merged.push(...sl.metrics);
-      }
-      const filtered = filter.pid !== undefined ? merged.filter((m) => m.pid === filter.pid) : merged;
-      filtered.sort((a, b) => a.timestamp - b.timestamp);
-      return this.downsampleMetrics(filtered, limit);
+      const { rangePoints } = this.selectSlicesForQuery({
+        hostId: filter.hostId,
+        sessionId: filter.sessionId,
+        pid: filter.pid,
+      });
+      return this.downsampleMetrics(rangePoints, limit);
     }
 
     if (filter?.sliceId && filter.sliceId !== "latest") {
@@ -542,6 +640,8 @@ export class TargetMonitor {
     sessionId?: string;
     sliceId?: string;
     sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
     pid?: number;
     spikeWindowId?: string;
     mode?: "normal" | "diff";
@@ -596,6 +696,50 @@ export class TargetMonitor {
         tree: buildFlameGraphTree(spikeStacks, "spike-root"),
         topFunctions: computeTopFunctions(spikeStacks, 15),
         sampleCount: spikeStacks.reduce((a, b) => a + b.value, 0),
+      };
+    }
+
+    // 自定义时间段动态拼接（手术刀精准勘探）
+    const hasCustomTime =
+      params.sliceId === "range" ||
+      (typeof params.startTime === "number" && Number.isFinite(params.startTime)) ||
+      (typeof params.endTime === "number" && Number.isFinite(params.endTime));
+
+    if (hasCustomTime) {
+      const { slices: hitSlices, rangeStacks } = this.selectSlicesForQuery({
+        hostId: params.hostId,
+        sessionId: params.sessionId,
+        sliceIds: params.sliceIds,
+        startTime: params.startTime,
+        endTime: params.endTime,
+        pid: params.pid,
+      });
+
+      if (params.mode === "diff" && allSlices.length > 0) {
+        const hitIds = new Set(hitSlices.map((s) => s.summary.id));
+        const outsideSlices = allSlices.filter((s) => !hitIds.has(s.summary.id) && !s.summary.hasSpike);
+        const baselineStacks = mergeFoldedStacks(
+          (outsideSlices.length > 0 ? outsideSlices : allSlices).map((s) => s.stacks)
+        );
+        const { diffs } = compareProfiles(
+          baselineStacks.length > 0 ? baselineStacks : rangeStacks,
+          rangeStacks,
+          200
+        );
+        const diffMap = new Map(diffs.map((d) => [d.functionName, d.deltaPercent]));
+        return {
+          tree: buildFlameGraphTree(rangeStacks, "custom-range-diff", diffMap),
+          topFunctions: computeTopFunctions(rangeStacks, 15),
+          sampleCount: rangeStacks.reduce((a, b) => a + b.value, 0),
+          activeSliceId: `range(${hitSlices.length}片)`,
+        };
+      }
+
+      return {
+        tree: buildFlameGraphTree(rangeStacks, "custom-range"),
+        topFunctions: computeTopFunctions(rangeStacks, 15),
+        sampleCount: rangeStacks.reduce((a, b) => a + b.value, 0),
+        activeSliceId: `range(${hitSlices.length}片)`,
       };
     }
 
@@ -792,22 +936,18 @@ export class TargetMonitor {
     hostId: string;
     sessionId?: string;
     sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
   }): ConsolidatedAnalysisReport {
-    let matched = this.sliceOrder
-      .map((id) => this.slicesById.get(id))
-      .filter((s): s is PersistedSliceFile => Boolean(s))
-      .filter((s) => s.summary.hostId === params.hostId);
+    const { slices: matched, rangePoints: allPoints, rangeStacks: mergedStacks, hasCustomRange } =
+      this.selectSlicesForQuery({
+        hostId: params.hostId,
+        sessionId: params.sessionId,
+        sliceIds: params.sliceIds,
+        startTime: params.startTime,
+        endTime: params.endTime,
+      });
 
-    if (params.sessionId) {
-      matched = matched.filter((s) => s.summary.sessionId === params.sessionId);
-    }
-    if (params.sliceIds && params.sliceIds.length > 0) {
-      const set = new Set(params.sliceIds);
-      matched = matched.filter((s) => set.has(s.summary.id));
-    }
-
-    const allPoints = matched.flatMap((s) => s.metrics).sort((a, b) => a.timestamp - b.timestamp);
-    const mergedStacks = mergeFoldedStacks(matched.map((s) => s.stacks));
     const topFunctions = computeTopFunctions(mergedStacks, 12);
     const totalSamples = allPoints.length;
     const cpuAvg =
@@ -826,15 +966,31 @@ export class TargetMonitor {
       totalSamples > 0
         ? Number(Math.max(...allPoints.map((m) => m.memMb)).toFixed(1))
         : 0;
+    const startMs =
+      typeof params.startTime === "number" && Number.isFinite(params.startTime)
+        ? params.startTime
+        : (allPoints[0]?.timestamp ?? matched[0]?.summary.startTime ?? 0);
+    const endMs =
+      typeof params.endTime === "number" && Number.isFinite(params.endTime)
+        ? params.endTime
+        : (allPoints[allPoints.length - 1]?.timestamp ?? matched[matched.length - 1]?.summary.endTime ?? 0);
+
     const spikeCount = Array.from(this.spikeWindows.values()).filter(
       (w) =>
         w.hostId === params.hostId &&
-        (!params.sessionId || w.sessionId === params.sessionId)
+        (!params.sessionId || w.sessionId === params.sessionId) &&
+        (!hasCustomRange || ((w.endTime ?? w.startTime) >= startMs && w.startTime <= endMs))
     ).length;
 
+    const rangeSuffix =
+      hasCustomRange ? `::${params.startTime ?? 0}-${params.endTime ?? 0}` : "";
+    const rangeKey = rangeSuffix ? `${params.hostId}::${params.sessionId || "*"}${rangeSuffix}` : "";
     const sessionKey = `${params.hostId}::${params.sessionId || "*"}`;
     const hostFallbackKey = `${params.hostId}::*`;
-    const ai = this.consolidatedConclusions.get(sessionKey) ?? this.consolidatedConclusions.get(hostFallbackKey);
+    const ai =
+      (rangeKey ? this.consolidatedConclusions.get(rangeKey) : undefined) ??
+      this.consolidatedConclusions.get(sessionKey) ??
+      this.consolidatedConclusions.get(hostFallbackKey);
 
     if (ai) {
       return {
@@ -842,8 +998,8 @@ export class TargetMonitor {
         sessionId: params.sessionId,
         sliceIds: matched.map((s) => s.summary.id),
         sliceCount: matched.length,
-        startTime: matched[0]?.summary.startTime ?? 0,
-        endTime: matched[matched.length - 1]?.summary.endTime ?? 0,
+        startTime: startMs,
+        endTime: endMs,
         totalSamples,
         cpuAvg,
         cpuPeak,
@@ -869,8 +1025,8 @@ export class TargetMonitor {
       sessionId: params.sessionId,
       sliceIds: matched.map((s) => s.summary.id),
       sliceCount: matched.length,
-      startTime: matched[0]?.summary.startTime ?? 0,
-      endTime: matched[matched.length - 1]?.summary.endTime ?? 0,
+      startTime: startMs,
+      endTime: endMs,
       totalSamples,
       cpuAvg,
       cpuPeak,
@@ -882,12 +1038,14 @@ export class TargetMonitor {
       conclusionSource: "pending",
       summary:
         matched.length > 0
-          ? `已整合 ${matched.length} 个本地时间分片（共 ${totalSamples} 条样本），等待 AI 通过 MCP perf_submit_ai_conclusion 回写整合结论。`
-          : "暂无可整合分析的本地时间分片。",
+          ? hasCustomRange
+            ? `已按自定义时间段动态拼接 ${matched.length} 个分片（精确命中 ${totalSamples} 条样本），等待 AI 通过 MCP perf_submit_ai_conclusion 回写结论。`
+            : `已整合 ${matched.length} 个本地时间分片（共 ${totalSamples} 条样本），等待 AI 通过 MCP perf_submit_ai_conclusion 回写整合结论。`
+          : "当前选定时间范围内暂无样本数据。",
       diagnosis:
         matched.length > 0
           ? [
-              `跨分片统计：CPU 均值 ${cpuAvg}%（峰值 ${cpuPeak}%），内存均值 ${memAvgMb}MB（峰值 ${memPeakMb}MB），捕获飙升窗口 ${spikeCount} 个。`,
+              `范围统计：CPU 均值 ${cpuAvg}%（峰值 ${cpuPeak}%），内存均值 ${memAvgMb}MB（峰值 ${memPeakMb}MB），捕获飙升窗口 ${spikeCount} 个。`,
               ...(topFn
                 ? [`合并调用栈最高热点函数：${topFn.functionName}（Self ${topFn.selfPercent}% / Total ${topFn.totalPercent}%）。`]
                 : []),
@@ -901,6 +1059,8 @@ export class TargetMonitor {
     hostId?: string;
     sessionId?: string;
     sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
     verdict: AttributionVerdict;
     confidence?: number;
     summary: string;
@@ -947,7 +1107,11 @@ export class TargetMonitor {
       throw new Error("submitAiConclusion 需要提供 spikeWindowId 或 hostId");
     }
 
-    const key = `${input.hostId}::${input.sessionId || "*"}`;
+    const rangeSuffix =
+      typeof input.startTime === "number" || typeof input.endTime === "number"
+        ? `::${input.startTime ?? 0}-${input.endTime ?? 0}`
+        : "";
+    const key = `${input.hostId}::${input.sessionId || "*"}${rangeSuffix}`;
     this.consolidatedConclusions.set(key, payload);
     this.persistConclusionsToDisk();
     return {
@@ -956,6 +1120,8 @@ export class TargetMonitor {
         hostId: input.hostId,
         sessionId: input.sessionId,
         sliceIds: input.sliceIds,
+        startTime: input.startTime,
+        endTime: input.endTime,
       }),
     };
   }

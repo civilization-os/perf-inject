@@ -73,6 +73,23 @@ function formatTime(ts: number) {
   return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
+function toDateTimeLocalValue(ts: number): string {
+  const d = new Date(ts);
+  const yyyy = d.getFullYear();
+  const mm = String(d.getMonth() + 1).padStart(2, "0");
+  const dd = String(d.getDate()).padStart(2, "0");
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mi = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${yyyy}-${mm}-${dd}T${hh}:${mi}:${ss}`;
+}
+
+function parseDateTimeLocalValue(val: string): number | undefined {
+  if (!val || !val.trim()) return undefined;
+  const parsed = Date.parse(val.trim());
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
 export default function App() {
   const [themeId, setThemeId] = useState<ThemeId>(getSavedTheme);
   const [view, setView] = useState<WorkspaceView>("monitor");
@@ -99,6 +116,10 @@ export default function App() {
   const [selectedSessionFilter, setSelectedSessionFilter] = useState<string>("");
   const [selectedSliceId, setSelectedSliceId] = useState<string>("latest");
   const [slicePage, setSlicePage] = useState<number>(1);
+  const [rangeStartInput, setRangeStartInput] = useState<string>("");
+  const [rangeEndInput, setRangeEndInput] = useState<string>("");
+  const [appliedRange, setAppliedRange] = useState<{ startTime: number; endTime: number } | null>(null);
+  const [rangeError, setRangeError] = useState<string>("");
   const [sliceSessions, setSliceSessions] = useState<SliceSessionSummary[]>([]);
   const [sliceData, setSliceData] = useState<{
     slices: TimeSliceSummary[];
@@ -257,6 +278,10 @@ export default function App() {
   useEffect(() => {
     setSelectedSessionFilter("");
     setSelectedSliceId("latest");
+    setAppliedRange(null);
+    setRangeStartInput("");
+    setRangeEndInput("");
+    setRangeError("");
     setSlicePage(1);
     setSelectedSpikeId(undefined);
     void refreshHostData(selectedHostId);
@@ -361,6 +386,14 @@ export default function App() {
   );
 
   useEffect(() => {
+    const sessMeta = sliceSessions.find((s) => s.sessionId === effectiveSessionId);
+    if (sessMeta && (!rangeStartInput || !rangeEndInput)) {
+      setRangeStartInput(toDateTimeLocalValue(sessMeta.startTime));
+      setRangeEndInput(toDateTimeLocalValue(sessMeta.endTime));
+    }
+  }, [effectiveSessionId, sliceSessions, rangeStartInput, rangeEndInput]);
+
+  useEffect(() => {
     let cancelled = false;
     const loadTimeSlicedViews = async () => {
       if (!selectedHostId) {
@@ -376,6 +409,10 @@ export default function App() {
 
       try {
         const activeSid = effectiveSessionId || undefined;
+        const isCustomRange = selectedSliceId === "range" && appliedRange !== null;
+        const rangeStart = isCustomRange ? appliedRange.startTime : undefined;
+        const rangeEnd = isCustomRange ? appliedRange.endTime : undefined;
+
         const [slRes, mRes, fgRes, consRes] = await Promise.all([
           api.getSlices({
             hostId: selectedHostId,
@@ -387,18 +424,24 @@ export default function App() {
             hostId: selectedHostId,
             sessionId: activeSid,
             sliceId: selectedSliceId,
+            startTime: rangeStart,
+            endTime: rangeEnd,
             limit: 180,
           }),
           api.getFlameGraph({
             hostId: selectedHostId,
             sessionId: activeSid,
             sliceId: selectedSliceId,
+            startTime: rangeStart,
+            endTime: rangeEnd,
             spikeWindowId: selectedSpikeId,
-            mode: selectedSpikeId || selectedSliceId === "all" ? flameMode : "normal",
+            mode: selectedSpikeId || selectedSliceId === "all" || isCustomRange ? flameMode : "normal",
           }),
           api.getConsolidatedAnalysis({
             hostId: selectedHostId,
             sessionId: activeSid,
+            startTime: rangeStart,
+            endTime: rangeEnd,
           }),
         ]);
         if (cancelled) return;
@@ -432,6 +475,7 @@ export default function App() {
     selectedHostId,
     effectiveSessionId,
     selectedSliceId,
+    appliedRange,
     slicePage,
     selectedSpikeId,
     flameMode,
@@ -1028,6 +1072,10 @@ export default function App() {
                               onClick={() => {
                                 setSelectedSessionFilter(ms.id);
                                 setSelectedSliceId("latest");
+                                setAppliedRange(null);
+                                setRangeStartInput("");
+                                setRangeEndInput("");
+                                setRangeError("");
                                 setSelectedSpikeId(undefined);
                                 setSlicePage(1);
                               }}
@@ -1250,6 +1298,21 @@ export default function App() {
                             <Layers size={12.5} color="var(--primary)" />
                             <strong>整合全部分片 (all)</strong>
                           </button>
+                          {appliedRange && (
+                            <button
+                              className={`spike-chip ${selectedSliceId === "range" && !selectedSpikeId ? "active" : ""}`}
+                              onClick={() => {
+                                setSelectedSliceId("range");
+                                setSelectedSpikeId(undefined);
+                              }}
+                              title="已应用自定义手术刀时间窗整合"
+                            >
+                              <Clock size={12.5} color="var(--amber)" />
+                              <strong className="mono">
+                                自定义勘探 {formatTime(appliedRange.startTime)}~{formatTime(appliedRange.endTime)}
+                              </strong>
+                            </button>
+                          )}
                           {sliceData.slices.map((sl) => (
                             <button
                               key={sl.id}
@@ -1265,6 +1328,106 @@ export default function App() {
                               <span className="mono" style={{ color: "var(--muted)" }}>Peak {sl.cpuPeak}% · {sl.sampleCount}样</span>
                             </button>
                           ))}
+                        </div>
+
+                        {/* 自定义手术刀时间段动态拼接栏 */}
+                        <div
+                          style={{
+                            marginTop: 10,
+                            padding: "8px 10px",
+                            borderRadius: 8,
+                            background: "var(--bg)",
+                            border: "1px solid var(--border)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "space-between",
+                            gap: 8,
+                            flexWrap: "wrap",
+                          }}
+                        >
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-2)", whiteSpace: "nowrap" }}>
+                              自定义时间整合（手术刀勘探）：
+                            </span>
+                            <input
+                              type="datetime-local"
+                              step="1"
+                              className="input mono"
+                              value={rangeStartInput}
+                              onChange={(e) => {
+                                setRangeStartInput(e.target.value);
+                                setRangeError("");
+                              }}
+                              style={{ width: 178, padding: "3px 6px", fontSize: 11.5 }}
+                              title="开始日期时间"
+                            />
+                            <span style={{ color: "var(--muted)", fontSize: 12 }}>~</span>
+                            <input
+                              type="datetime-local"
+                              step="1"
+                              className="input mono"
+                              value={rangeEndInput}
+                              onChange={(e) => {
+                                setRangeEndInput(e.target.value);
+                                setRangeError("");
+                              }}
+                              style={{ width: 178, padding: "3px 6px", fontSize: 11.5 }}
+                              title="结束日期时间"
+                            />
+                          </div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <button
+                              className="btn"
+                              style={{ padding: "3px 8px", fontSize: 11.5, whiteSpace: "nowrap" }}
+                              onClick={() => {
+                                const sessMeta = sliceSessions.find((s) => s.sessionId === effectiveSessionId);
+                                if (sessMeta) {
+                                  setRangeStartInput(toDateTimeLocalValue(sessMeta.startTime));
+                                  setRangeEndInput(toDateTimeLocalValue(sessMeta.endTime));
+                                  setRangeError("");
+                                }
+                              }}
+                              title="填入当前选中会话的起始与结束时间"
+                            >
+                              填入会话起止
+                            </button>
+                            <button
+                              className="btn btn-primary"
+                              style={{ padding: "3px 10px", fontSize: 11.5, whiteSpace: "nowrap" }}
+                              onClick={() => {
+                                const st = parseDateTimeLocalValue(rangeStartInput);
+                                const et = parseDateTimeLocalValue(rangeEndInput);
+                                if (st === undefined || et === undefined) {
+                                  setRangeError("请填写完整的开始与结束日期时间");
+                                  return;
+                                }
+                                if (st >= et) {
+                                  setRangeError("结束时间必须晚于开始时间");
+                                  return;
+                                }
+                                setRangeError("");
+                                setAppliedRange({ startTime: st, endTime: et });
+                                setSelectedSliceId("range");
+                                setSelectedSpikeId(undefined);
+                              }}
+                            >
+                              动态拼接勘探
+                            </button>
+                            {selectedSliceId === "range" && (
+                              <button
+                                className="btn"
+                                style={{ padding: "3px 8px", fontSize: 11.5, whiteSpace: "nowrap" }}
+                                onClick={() => {
+                                  setSelectedSliceId("latest");
+                                }}
+                              >
+                                退出自定义
+                              </button>
+                            )}
+                          </div>
+                          {rangeError && (
+                            <div style={{ width: "100%", fontSize: 11, color: "var(--danger)" }}>{rangeError}</div>
+                          )}
                         </div>
                       </div>
                     )}
@@ -1452,6 +1615,11 @@ export default function App() {
                       >
                         <option value="latest">最新时间分片 (latest)</option>
                         <option value="all">整合全部分片 (all)</option>
+                        {appliedRange && (
+                          <option value="range">
+                            自定义勘探 ({formatTime(appliedRange.startTime)}~{formatTime(appliedRange.endTime)})
+                          </option>
+                        )}
                         {sliceData.slices.map((sl) => (
                           <option key={sl.id} value={sl.id}>
                             分片 #{sl.sliceIndex} · {formatTime(sl.startTime)}~{formatTime(sl.endTime)} ({sl.sampleCount}样)

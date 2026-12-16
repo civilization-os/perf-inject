@@ -68,6 +68,17 @@ function readJsonBody<T = Record<string, unknown>>(req: http.IncomingMessage, ma
   });
 }
 
+function parseTimestampParam(raw: string | null | undefined): number | undefined {
+  if (!raw || !raw.trim()) return undefined;
+  const trimmed = raw.trim();
+  if (/^\d{10,15}$/.test(trimmed)) {
+    const n = Number(trimmed);
+    return Number.isFinite(n) ? n : undefined;
+  }
+  const ms = Date.parse(trimmed);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
 function sendJson(res: http.ServerResponse, status: number, data: unknown) {
   res.statusCode = status;
   res.setHeader("Content-Type", "application/json; charset=utf-8");
@@ -485,9 +496,11 @@ async function handleApiRequest(
   if (method === "GET" && pathname === "/api/slices") {
     const hostId = url.searchParams.get("hostId") ?? undefined;
     const sessionId = url.searchParams.get("sessionId") ?? undefined;
+    const startTime = parseTimestampParam(url.searchParams.get("startTime"));
+    const endTime = parseTimestampParam(url.searchParams.get("endTime"));
     const page = Number(url.searchParams.get("page") || "1");
     const pageSize = Number(url.searchParams.get("pageSize") || "12");
-    sendJson(res, 200, ctx.targetMonitor.listTimeSlices({ hostId, sessionId, page, pageSize }));
+    sendJson(res, 200, ctx.targetMonitor.listTimeSlices({ hostId, sessionId, startTime, endTime, page, pageSize }));
     return;
   }
 
@@ -497,11 +510,13 @@ async function handleApiRequest(
     const sliceId = url.searchParams.get("sliceId") ?? undefined;
     const sliceIdsRaw = url.searchParams.get("sliceIds");
     const sliceIds = sliceIdsRaw ? sliceIdsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const startTime = parseTimestampParam(url.searchParams.get("startTime"));
+    const endTime = parseTimestampParam(url.searchParams.get("endTime"));
     const pidRaw = url.searchParams.get("pid");
     const pid = pidRaw ? Number(pidRaw) : undefined;
     const limit = Number(url.searchParams.get("limit") || "180");
     sendJson(res, 200, {
-      metrics: ctx.targetMonitor.getMetrics({ hostId, sessionId, sliceId, sliceIds, pid, limit }),
+      metrics: ctx.targetMonitor.getMetrics({ hostId, sessionId, sliceId, sliceIds, startTime, endTime, pid, limit }),
     });
     return;
   }
@@ -525,8 +540,10 @@ async function handleApiRequest(
     const sessionId = url.searchParams.get("sessionId") ?? undefined;
     const sliceIdsRaw = url.searchParams.get("sliceIds");
     const sliceIds = sliceIdsRaw ? sliceIdsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const startTime = parseTimestampParam(url.searchParams.get("startTime"));
+    const endTime = parseTimestampParam(url.searchParams.get("endTime"));
     sendJson(res, 200, {
-      report: ctx.targetMonitor.getConsolidatedAnalysis({ hostId, sessionId, sliceIds }),
+      report: ctx.targetMonitor.getConsolidatedAnalysis({ hostId, sessionId, sliceIds, startTime, endTime }),
     });
     return;
   }
@@ -537,6 +554,8 @@ async function handleApiRequest(
       hostId?: string;
       sessionId?: string;
       sliceIds?: string[];
+      startTime?: number | string;
+      endTime?: number | string;
       verdict: AttributionVerdict;
       confidence?: number;
       summary: string;
@@ -544,7 +563,11 @@ async function handleApiRequest(
       recommendations?: string[];
       author?: string;
     }>(req);
-    const result = ctx.targetMonitor.submitAiConclusion(body);
+    const result = ctx.targetMonitor.submitAiConclusion({
+      ...body,
+      startTime: parseTimestampParam(body.startTime !== undefined ? String(body.startTime) : undefined),
+      endTime: parseTimestampParam(body.endTime !== undefined ? String(body.endTime) : undefined),
+    });
     ctx.bridge.emit("ingested", { aiConclusion: result });
     sendJson(res, 200, result);
     return;
@@ -556,11 +579,23 @@ async function handleApiRequest(
     const sliceId = url.searchParams.get("sliceId") ?? undefined;
     const sliceIdsRaw = url.searchParams.get("sliceIds");
     const sliceIds = sliceIdsRaw ? sliceIdsRaw.split(",").map((s) => s.trim()).filter(Boolean) : undefined;
+    const startTime = parseTimestampParam(url.searchParams.get("startTime"));
+    const endTime = parseTimestampParam(url.searchParams.get("endTime"));
     const pidRaw = url.searchParams.get("pid");
     const pid = pidRaw ? Number(pidRaw) : undefined;
     const spikeWindowId = url.searchParams.get("spikeWindowId") ?? undefined;
     const mode = (url.searchParams.get("mode") as "normal" | "diff" | null) ?? "normal";
-    const flame = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, sliceIds, pid, spikeWindowId, mode });
+    const flame = ctx.targetMonitor.getFlameGraph({
+      hostId,
+      sessionId,
+      sliceId,
+      sliceIds,
+      startTime,
+      endTime,
+      pid,
+      spikeWindowId,
+      mode,
+    });
     sendJson(res, 200, flame);
     return;
   }

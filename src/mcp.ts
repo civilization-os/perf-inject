@@ -126,13 +126,15 @@ export const PERF_TOOL_DEFINITIONS = [
   },
   {
     name: "perf_get_consolidated_analysis",
-    description: "跨时间分片整合分析：聚合多个本地时间分片的 CPU/内存趋势、合并调用栈 Top 热点与 AI 整合结论",
+    description: "跨时间分片动态整合分析（手术刀精准时间段勘探）：支持按时间分片或任意 startTime~endTime 窗口动态拼接 CPU/内存、Top 热点与 AI 整合结论",
     inputSchema: {
       type: "object",
       properties: {
         hostId: { type: "string", description: "目标主机 ID" },
         sessionId: { type: "string", description: "可选，限定注入会话 ID" },
-        sliceIds: { type: "array", items: { type: "string" }, description: "可选，限定整合的指定时间分片 ID 列表；不传则整合全部" },
+        sliceIds: { type: "array", items: { type: "string" }, description: "可选，限定整合的指定时间分片 ID 列表" },
+        startTime: { type: ["number", "string"], description: "可选，自定义勘探开始日期时间（ISO 字符串如 '2026-12-17T01:30:00' 或毫秒时间戳）" },
+        endTime: { type: ["number", "string"], description: "可选，自定义勘探结束日期时间（ISO 字符串或毫秒时间戳）" },
       },
       required: ["hostId"],
     },
@@ -147,6 +149,8 @@ export const PERF_TOOL_DEFINITIONS = [
         hostId: { type: "string", description: "主机 ID（用于回写跨分片整合分析结论）" },
         sessionId: { type: "string", description: "可选，整合分析对应的注入会话 ID" },
         sliceIds: { type: "array", items: { type: "string" }, description: "可选，参与此次整合分析的时间分片 ID 列表" },
+        startTime: { type: ["number", "string"], description: "可选，自定义勘探时间段起点（回写定向时间段结论）" },
+        endTime: { type: ["number", "string"], description: "可选，自定义勘探时间段终点" },
         verdict: { type: "string", enum: ["code_anomaly", "business_scaling", "mixed"], description: "归因判定结论" },
         confidence: { type: "number", description: "置信度 0~1（默认 0.92）" },
         summary: { type: "string", description: "一句话核心归因结论" },
@@ -159,12 +163,14 @@ export const PERF_TOOL_DEFINITIONS = [
   },
   {
     name: "perf_list_time_slices",
-    description: "按页查询本地电脑存储的时间分片摘要（支持按主机或注入会话过滤，服务器零持久化占用）",
+    description: "按页查询本地电脑存储的时间分片摘要（支持按主机、注入会话及 startTime~endTime 过滤，服务器零持久化占用）",
     inputSchema: {
       type: "object",
       properties: {
         hostId: { type: "string", description: "可选，主机 ID" },
         sessionId: { type: "string", description: "可选，注入会话 ID" },
+        startTime: { type: ["number", "string"], description: "可选，筛选重叠的开始时间（ISO 或毫秒时间戳）" },
+        endTime: { type: ["number", "string"], description: "可选，筛选重叠的结束时间（ISO 或毫秒时间戳）" },
         page: { type: "number", description: "页码（从 1 开始，第 1 页为最新分片）" },
         pageSize: { type: "number", description: "每页分片数（默认 12）" },
       },
@@ -172,14 +178,16 @@ export const PERF_TOOL_DEFINITIONS = [
   },
   {
     name: "perf_get_flamegraph_summary",
-    description: "按「注入会话 + 时间分片(sliceId / 'latest' / 'all' 整合)」或异常窗口获取剪枝后的 Top-N 热点函数与调用栈摘要",
+    description: "按「注入会话 + 时间分片(sliceId / 'latest' / 'all' / 'range')」、任意 startTime~endTime 或异常窗口动态拼接 Top-N 热点函数与调用栈摘要",
     inputSchema: {
       type: "object",
       properties: {
         hostId: { type: "string" },
         sessionId: { type: "string", description: "可选，限定注入会话 ID" },
-        sliceId: { type: "string", description: "可选，指定时间分片 ID、'latest'（最新单片）或 'all'（跨分片整合）" },
+        sliceId: { type: "string", description: "可选，指定时间分片 ID、'latest'（最新单片）、'all'（全部分片）或 'range'（按 startTime~endTime 动态拼接）" },
         sliceIds: { type: "array", items: { type: "string" }, description: "可选，整合指定的多个时间分片 ID" },
+        startTime: { type: ["number", "string"], description: "可选，自定义勘探开始日期时间（ISO 或毫秒时间戳）" },
+        endTime: { type: ["number", "string"], description: "可选，自定义勘探结束日期时间（ISO 或毫秒时间戳）" },
         pid: { type: "number" },
         spikeWindowId: { type: "string" },
         mode: { type: "string", enum: ["normal", "diff"] },
@@ -346,7 +354,9 @@ export async function executePerfTool(
         const hostId = requireStr(args.hostId, "hostId");
         const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
         const sliceIds = Array.isArray(args.sliceIds) ? args.sliceIds.map(String) : undefined;
-        return okJson(ctx.targetMonitor.getConsolidatedAnalysis({ hostId, sessionId, sliceIds }));
+        const startTime = parseOptionalTimestamp(args.startTime);
+        const endTime = parseOptionalTimestamp(args.endTime);
+        return okJson(ctx.targetMonitor.getConsolidatedAnalysis({ hostId, sessionId, sliceIds, startTime, endTime }));
       }
       case "perf_submit_ai_conclusion": {
         const verdict = requireStr(args.verdict, "verdict") as AttributionVerdict;
@@ -359,6 +369,8 @@ export async function executePerfTool(
           hostId: typeof args.hostId === "string" ? args.hostId : undefined,
           sessionId: typeof args.sessionId === "string" ? args.sessionId : undefined,
           sliceIds: Array.isArray(args.sliceIds) ? args.sliceIds.map(String) : undefined,
+          startTime: parseOptionalTimestamp(args.startTime),
+          endTime: parseOptionalTimestamp(args.endTime),
           verdict,
           confidence: typeof args.confidence === "number" ? args.confidence : undefined,
           summary,
@@ -372,19 +384,33 @@ export async function executePerfTool(
       case "perf_list_time_slices": {
         const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
         const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
+        const startTime = parseOptionalTimestamp(args.startTime);
+        const endTime = parseOptionalTimestamp(args.endTime);
         const page = typeof args.page === "number" ? args.page : 1;
         const pageSize = typeof args.pageSize === "number" ? args.pageSize : 12;
-        return okJson(ctx.targetMonitor.listTimeSlices({ hostId, sessionId, page, pageSize }));
+        return okJson(ctx.targetMonitor.listTimeSlices({ hostId, sessionId, startTime, endTime, page, pageSize }));
       }
       case "perf_get_flamegraph_summary": {
         const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
         const sessionId = typeof args.sessionId === "string" ? args.sessionId : undefined;
         const sliceId = typeof args.sliceId === "string" ? args.sliceId : undefined;
         const sliceIds = Array.isArray(args.sliceIds) ? args.sliceIds.map(String) : undefined;
+        const startTime = parseOptionalTimestamp(args.startTime);
+        const endTime = parseOptionalTimestamp(args.endTime);
         const pid = typeof args.pid === "number" ? args.pid : undefined;
         const spikeWindowId = typeof args.spikeWindowId === "string" ? args.spikeWindowId : undefined;
         const mode = args.mode === "diff" ? "diff" : "normal";
-        const res = ctx.targetMonitor.getFlameGraph({ hostId, sessionId, sliceId, sliceIds, pid, spikeWindowId, mode });
+        const res = ctx.targetMonitor.getFlameGraph({
+          hostId,
+          sessionId,
+          sliceId,
+          sliceIds,
+          startTime,
+          endTime,
+          pid,
+          spikeWindowId,
+          mode,
+        });
         return okJson({
           activeSliceId: res.activeSliceId,
           sampleCount: res.sampleCount,
@@ -436,7 +462,7 @@ export async function executePerfTool(
 
 export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () => string): Server {
   const server = new Server(
-    { name: "perf-inject", version: "1.0.12" },
+    { name: "perf-inject", version: "1.0.13" },
     { capabilities: { tools: {}, resources: {} } }
   );
 
@@ -458,6 +484,20 @@ export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () 
   });
 
   return server;
+}
+
+function parseOptionalTimestamp(val: unknown): number | undefined {
+  if (typeof val === "number" && Number.isFinite(val)) return val;
+  if (typeof val === "string" && val.trim()) {
+    const trimmed = val.trim();
+    if (/^\d{10,15}$/.test(trimmed)) {
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : undefined;
+    }
+    const parsed = Date.parse(trimmed);
+    return Number.isFinite(parsed) ? parsed : undefined;
+  }
+  return undefined;
 }
 
 function requireStr(val: unknown, name: string): string {

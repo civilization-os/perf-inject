@@ -469,10 +469,19 @@ export const api = {
       method: "POST",
       body: JSON.stringify(policy),
     }),
-  getSlices: (params: { hostId?: string; sessionId?: string; page?: number; pageSize?: number }) => {
+  getSlices: (params: {
+    hostId?: string;
+    sessionId?: string;
+    startTime?: number;
+    endTime?: number;
+    page?: number;
+    pageSize?: number;
+  }) => {
     const q = new URLSearchParams();
     if (params.hostId) q.set("hostId", params.hostId);
     if (params.sessionId) q.set("sessionId", params.sessionId);
+    if (params.startTime !== undefined) q.set("startTime", String(params.startTime));
+    if (params.endTime !== undefined) q.set("endTime", String(params.endTime));
     if (params.page) q.set("page", String(params.page));
     if (params.pageSize) q.set("pageSize", String(params.pageSize));
     return request<{
@@ -486,7 +495,15 @@ export const api = {
       `/api/slices?${q.toString()}`
     );
   },
-  getMetrics: (params: { hostId: string; sessionId?: string; sliceId?: string; sliceIds?: string[]; limit?: number }) => {
+  getMetrics: (params: {
+    hostId: string;
+    sessionId?: string;
+    sliceId?: string;
+    sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
+    limit?: number;
+  }) => {
     const q = new URLSearchParams({
       hostId: params.hostId,
       limit: String(params.limit ?? 180),
@@ -494,16 +511,26 @@ export const api = {
     if (params.sessionId) q.set("sessionId", params.sessionId);
     if (params.sliceId) q.set("sliceId", params.sliceId);
     if (params.sliceIds && params.sliceIds.length > 0) q.set("sliceIds", params.sliceIds.join(","));
+    if (params.startTime !== undefined) q.set("startTime", String(params.startTime));
+    if (params.endTime !== undefined) q.set("endTime", String(params.endTime));
     return request<{ metrics: TargetMetricPoint[] }>(`/api/metrics?${q.toString()}`);
   },
   getSpikes: (hostId: string) =>
     request<{ spikes: SpikeWindow[] }>(`/api/spikes?hostId=${encodeURIComponent(hostId)}`),
   analyzeSpike: (spikeId: string) =>
     request<{ report: SpikeAnalysisReport }>(`/api/spikes/${encodeURIComponent(spikeId)}/analyze`),
-  getConsolidatedAnalysis: (params: { hostId: string; sessionId?: string; sliceIds?: string[] }) => {
+  getConsolidatedAnalysis: (params: {
+    hostId: string;
+    sessionId?: string;
+    sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
+  }) => {
     const q = new URLSearchParams({ hostId: params.hostId });
     if (params.sessionId) q.set("sessionId", params.sessionId);
     if (params.sliceIds && params.sliceIds.length > 0) q.set("sliceIds", params.sliceIds.join(","));
+    if (params.startTime !== undefined) q.set("startTime", String(params.startTime));
+    if (params.endTime !== undefined) q.set("endTime", String(params.endTime));
     return request<{ report: ConsolidatedAnalysisReport }>(`/api/analysis/consolidated?${q.toString()}`);
   },
   submitAiConclusion: (payload: Record<string, unknown>) =>
@@ -519,6 +546,8 @@ export const api = {
     sessionId?: string;
     sliceId?: string;
     sliceIds?: string[];
+    startTime?: number;
+    endTime?: number;
     spikeWindowId?: string;
     mode: "normal" | "diff";
   }) => {
@@ -526,6 +555,8 @@ export const api = {
     if (params.sessionId) q.set("sessionId", params.sessionId);
     if (params.sliceId) q.set("sliceId", params.sliceId);
     if (params.sliceIds && params.sliceIds.length > 0) q.set("sliceIds", params.sliceIds.join(","));
+    if (params.startTime !== undefined) q.set("startTime", String(params.startTime));
+    if (params.endTime !== undefined) q.set("endTime", String(params.endTime));
     if (params.spikeWindowId) q.set("spikeWindowId", params.spikeWindowId);
     return request<{ tree: FlameNode; topFunctions: TopFunctionStat[]; sampleCount: number; activeSliceId?: string }>(
       `/api/flamegraph?${q.toString()}`

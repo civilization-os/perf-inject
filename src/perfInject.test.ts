@@ -401,6 +401,60 @@ describe("PerfInject Core", () => {
     expect(consBefore.sliceCount).toBe(3);
     expect(consBefore.cpuPeak).toBe(48);
     expect(consBefore.conclusionSource).toBe("pending");
+
+    // 自定义时间段动态拼接（手术刀精准勘探：仅切取第2片~第3片之间 [t0+60s, t0+135s]）
+    const rangeStart = t0 + 60_000;
+    const rangeEnd = t0 + 135_000;
+    const rangeMetrics = reloadedCtx.targetMonitor.getMetrics({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      sliceId: "range",
+      startTime: rangeStart,
+      endTime: rangeEnd,
+    });
+    expect(rangeMetrics.length).toBe(2);
+    expect(rangeMetrics.every((m) => m.timestamp >= rangeStart && m.timestamp <= rangeEnd)).toBe(true);
+
+    const rangeFlame = reloadedCtx.targetMonitor.getFlameGraph({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      sliceId: "range",
+      startTime: rangeStart,
+      endTime: rangeEnd,
+      mode: "normal",
+    });
+    expect(rangeFlame.activeSliceId).toBe("range(2片)");
+    expect(rangeFlame.topFunctions.some((f) => f.functionName.includes("HotLoop"))).toBe(true);
+    expect(rangeFlame.topFunctions.some((f) => f.functionName.includes("Handler"))).toBe(false);
+
+    const rangeCons = reloadedCtx.targetMonitor.getConsolidatedAnalysis({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      startTime: rangeStart,
+      endTime: rangeEnd,
+    });
+    expect(rangeCons.sliceCount).toBe(2);
+    expect(rangeCons.totalSamples).toBe(2);
+    expect(rangeCons.cpuPeak).toBe(48);
+
+    // AI 回写该手术刀时间窗专属结论
+    reloadedCtx.targetMonitor.submitAiConclusion({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      startTime: rangeStart,
+      endTime: rangeEnd,
+      verdict: "code_anomaly",
+      summary: "手术刀窗 [t0+60s~t0+135s] 内 HotLoop 占比突增",
+      author: "Antigravity-AI",
+    });
+    const rangeConsAfterAi = reloadedCtx.targetMonitor.getConsolidatedAnalysis({
+      hostId: "prod-order-01",
+      sessionId: session.id,
+      startTime: rangeStart,
+      endTime: rangeEnd,
+    });
+    expect(rangeConsAfterAi.conclusionSource).toBe("ai");
+    expect(rangeConsAfterAi.summary).toContain("手术刀窗");
   });
 
   it("支持 AI MCP 回写飙升与整合结论（AI 已回写时锁定展示且不再自动覆盖）", async () => {
