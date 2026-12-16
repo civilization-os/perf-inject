@@ -435,6 +435,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ sessionId, cleanup: true }),
     }),
+  restartInject: (sessionId: string, opts?: { reportIntervalSec?: number; sliceDurationSec?: number }) =>
+    request<{ session: InjectionSession }>("/api/inject/restart", {
+      method: "POST",
+      body: JSON.stringify({ sessionId, ...(opts ?? {}) }),
+    }),
+  deleteSession: (sessionId: string) =>
+    request<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    }),
   getAutoRules: () => request<{ rules: AutoScriptRule[] }>("/api/auto-rules"),
   getHealthGuard: () =>
     request<{ policy: HealthGuardPolicy; snapshots: AgentHealthSnapshot[] }>("/api/health-guard"),

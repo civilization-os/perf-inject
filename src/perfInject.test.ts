@@ -5,6 +5,7 @@ import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
 import { WebSocket } from "ws";
 import { createPerfInjectContext } from "./runtime.js";
+import { PRESET_AGENT_SOURCES } from "./bundles/bundleManager.js";
 import { loadAppSettings, saveAppSettings } from "./settingsStore.js";
 import { detectProcessLanguage } from "./injector/languageDetector.js";
 import { parsePprofBuffer } from "./profiler/pprofParser.js";
@@ -133,6 +134,8 @@ describe("PerfInject Core", () => {
     const bundles = ctx.injector.bundleManager.listBundles();
     expect(bundles.some((b) => b.name === "perf-inject-agent_linux_amd64.tar.gz")).toBe(true);
     expect(bundles.some((b) => b.name === "perf-inject-agent_linux_arm64.tar.gz")).toBe(true);
+    expect(PRESET_AGENT_SOURCES.filter((p) => p.arch === "amd64").length).toBeGreaterThanOrEqual(4);
+    expect(PRESET_AGENT_SOURCES.filter((p) => p.arch === "arm64").length).toBeGreaterThanOrEqual(4);
   });
 
   it("HealthGuard 能在 eBPF 占用过高时自动降频并在超硬阈值时熔断停采", async () => {
@@ -514,5 +517,32 @@ describe("PerfInject Core", () => {
     } finally {
       await srv.close();
     }
+  });
+
+  it("支持已停止会话原地重新启动 (restartInjection) 与删除记录", async () => {
+    const ctx = createTestContext();
+    ctx.injector.ensureSimulatedHost("prod-order-01");
+    const session = await ctx.injector.startInjection({
+      hostId: "prod-order-01",
+      mode: "ai",
+      pids: [10842],
+      reportIntervalSec: 5,
+      sliceDurationSec: 300,
+    });
+    await ctx.injector.stopInjection(session.id);
+    expect(ctx.injector.getSession(session.id)?.status).toBe("stopped");
+
+    const restarted = await ctx.injector.restartInjection(session.id, {
+      reportIntervalSec: 10,
+      sliceDurationSec: 600,
+    });
+    expect(restarted.id).toBe(session.id);
+    expect(restarted.status).toBe("running");
+    expect(restarted.reportIntervalSec).toBe(10);
+    expect(restarted.sliceDurationSec).toBe(600);
+
+    await ctx.injector.stopInjection(session.id);
+    expect(ctx.injector.deleteSession(session.id)).toBe(true);
+    expect(ctx.injector.getSession(session.id)).toBeUndefined();
   });
 });

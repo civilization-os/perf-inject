@@ -347,6 +347,15 @@ async function handleApiRequest(
     return;
   }
 
+  const sessionDeleteMatch = pathname.match(/^\/api\/sessions\/([^/]+)$/);
+  if (method === "DELETE" && sessionDeleteMatch) {
+    const sessionId = decodeURIComponent(sessionDeleteMatch[1]);
+    const ok = ctx.injector.deleteSession(sessionId);
+    ctx.bridge.emit("ingested", { deletedSessionId: sessionId });
+    sendJson(res, 200, { ok, sessionId });
+    return;
+  }
+
   const sessionLogMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/logs$/);
   if (method === "GET" && sessionLogMatch) {
     const sessionId = decodeURIComponent(sessionLogMatch[1]);
@@ -385,6 +394,22 @@ async function handleApiRequest(
     const body = await readJsonBody<{ sessionId: string; cleanup?: boolean }>(req);
     const session = await ctx.injector.stopInjection(body.sessionId, body.cleanup ?? true);
     ctx.bridge.emit("ingested", { stopped: session });
+    sendJson(res, 200, { session });
+    return;
+  }
+
+  if (method === "POST" && pathname === "/api/inject/restart") {
+    const body = await readJsonBody<{
+      sessionId: string;
+      reportIntervalSec?: number;
+      sliceDurationSec?: number;
+    }>(req);
+    const session = await ctx.injector.restartInjection(body.sessionId, {
+      reportIntervalSec: body.reportIntervalSec,
+      sliceDurationSec: body.sliceDurationSec,
+    });
+    ctx.targetMonitor.configureSessionSlice(session.id, session.sliceDurationSec);
+    ctx.bridge.emit("ingested", { session });
     sendJson(res, 200, { session });
     return;
   }

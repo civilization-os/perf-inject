@@ -25,18 +25,60 @@ export interface PresetBundleSource {
 
 export const PRESET_AGENT_SOURCES: PresetBundleSource[] = [
   {
+    id: "parca-agent-amd64",
+    name: "parca-agent-static_0.52.1_Linux_x86_64",
+    arch: "amd64",
+    description: "Parca Agent v0.52.1 官方静态单二进制（eBPF 连续 CPU/GPU 剖析，Linux x86_64）",
+    url: "https://github.com/parca-dev/parca-agent/releases/download/v0.52.1/parca-agent-static_0.52.1_Linux_x86_64",
+  },
+  {
+    id: "parca-agent-arm64",
+    name: "parca-agent-static_0.52.1_Linux_aarch64",
+    arch: "arm64",
+    description: "Parca Agent v0.52.1 官方静态单二进制（eBPF 连续 CPU/GPU 剖析，Linux ARM64）",
+    url: "https://github.com/parca-dev/parca-agent/releases/download/v0.52.1/parca-agent-static_0.52.1_Linux_aarch64",
+  },
+  {
     id: "alloy-amd64",
     name: "alloy-linux-amd64.zip",
     arch: "amd64",
-    description: "Grafana Alloy 官方包（内置 pyroscope.ebpf 性能剖析器，Linux x86_64）",
+    description: "Grafana Alloy v1.23.0 官方包（内置 pyroscope.ebpf 性能剖析器，Linux x86_64）",
     url: "https://github.com/grafana/alloy/releases/download/v1.23.0/alloy-linux-amd64.zip",
   },
   {
     id: "alloy-arm64",
     name: "alloy-linux-arm64.zip",
     arch: "arm64",
-    description: "Grafana Alloy 官方包（内置 pyroscope.ebpf 性能剖析器，Linux ARM64）",
+    description: "Grafana Alloy v1.23.0 官方包（内置 pyroscope.ebpf 性能剖析器，Linux ARM64）",
     url: "https://github.com/grafana/alloy/releases/download/v1.23.0/alloy-linux-arm64.zip",
+  },
+  {
+    id: "beyla-amd64",
+    name: "beyla-linux-amd64-v3.46.0.tar.gz",
+    arch: "amd64",
+    description: "Grafana Beyla v3.46.0（零侵入 eBPF HTTP/gRPC/SQL 自动追踪与剖析，Linux x86_64）",
+    url: "https://github.com/grafana/beyla/releases/download/v3.46.0/beyla-linux-amd64-v3.46.0.tar.gz",
+  },
+  {
+    id: "beyla-arm64",
+    name: "beyla-linux-arm64-v3.46.0.tar.gz",
+    arch: "arm64",
+    description: "Grafana Beyla v3.46.0（零侵入 eBPF HTTP/gRPC/SQL 自动追踪与剖析，Linux ARM64）",
+    url: "https://github.com/grafana/beyla/releases/download/v3.46.0/beyla-linux-arm64-v3.46.0.tar.gz",
+  },
+  {
+    id: "pyroscope-amd64",
+    name: "pyroscope_2.5.1_linux_amd64.tar.gz",
+    arch: "amd64",
+    description: "Grafana Pyroscope v2.5.1（持续剖析服务端 / profilecli，Linux x86_64）",
+    url: "https://github.com/grafana/pyroscope/releases/download/v2.5.1/pyroscope_2.5.1_linux_amd64.tar.gz",
+  },
+  {
+    id: "pyroscope-arm64",
+    name: "pyroscope_2.5.1_linux_arm64.tar.gz",
+    arch: "arm64",
+    description: "Grafana Pyroscope v2.5.1（持续剖析服务端 / profilecli，Linux ARM64）",
+    url: "https://github.com/grafana/pyroscope/releases/download/v2.5.1/pyroscope_2.5.1_linux_arm64.tar.gz",
   },
 ];
 
@@ -67,7 +109,9 @@ export class BundleManager {
     const scanDir = (dir: string, source: "builtin" | "user") => {
       if (!fs.existsSync(dir)) return;
       for (const file of fs.readdirSync(dir)) {
-        if (!/\.(tar\.gz|tgz|zip)$/i.test(file)) continue;
+        const isArchive = /\.(tar\.gz|tgz|zip)$/i.test(file);
+        const isStandaloneBin = /^(parca-agent|alloy|beyla|pyroscope|perf-inject-agent)/i.test(file) && !file.endsWith(".downloading");
+        if (!isArchive && !isStandaloneBin) continue;
         if (seen.has(file)) continue;
         const full = path.join(dir, file);
         const stat = fs.statSync(full);
@@ -105,8 +149,10 @@ export class BundleManager {
       throw new Error(`文件不存在: ${sourceFilePath}`);
     }
     const name = path.basename(sourceFilePath);
-    if (!/\.(tar\.gz|tgz|zip)$/i.test(name)) {
-      throw new Error("仅支持导入 .tar.gz / .tgz / .zip 格式的 Agent 压缩包");
+    const isArchive = /\.(tar\.gz|tgz|zip)$/i.test(name);
+    const isBinary = !path.extname(name) || /^(parca-agent|alloy|beyla|pyroscope|perf-inject-agent)/i.test(name);
+    if (!isArchive && !isBinary) {
+      throw new Error("仅支持导入 .tar.gz / .tgz / .zip 压缩包或官方静态二进制文件");
     }
     fs.mkdirSync(this.userBundlesDir, { recursive: true });
     const dest = path.join(this.userBundlesDir, name);

@@ -1486,10 +1486,37 @@ export default function App() {
                                 <td><span className="pill blue">{s.mode}</span></td>
                                 <td><span className={`pill ${s.status === "running" ? "green" : s.status === "stopped" ? "blue" : "amber"}`}>{s.status}</span></td>
                                 <td>
-                                  <div style={{ display: "flex", gap: 6 }}>
+                                  <div style={{ display: "flex", gap: 6, flexWrap: "wrap", whiteSpace: "nowrap" }}>
+                                    {(s.status === "stopped" || s.status === "tripped") ? (
+                                      <button
+                                        className="btn btn-primary"
+                                        style={{ padding: "3px 8px", whiteSpace: "nowrap" }}
+                                        onClick={() =>
+                                          void runAction(`正在重新启动会话 ${s.id}...`, async () => {
+                                            await api.restartInject(s.id, { reportIntervalSec, sliceDurationSec });
+                                            await syncTelemetry(selectedHostId);
+                                          })
+                                        }
+                                      >
+                                        <Play size={11} /> 启动
+                                      </button>
+                                    ) : (
+                                      <button
+                                        className="btn btn-danger"
+                                        style={{ padding: "3px 8px", whiteSpace: "nowrap" }}
+                                        onClick={() =>
+                                          void runAction(`正在停止会话 ${s.id}...`, async () => {
+                                            await api.stopInject(s.id);
+                                            await syncTelemetry(selectedHostId);
+                                          })
+                                        }
+                                      >
+                                        <Square size={11} /> 停止
+                                      </button>
+                                    )}
                                     <button
                                       className="btn"
-                                      style={{ padding: "2px 8px" }}
+                                      style={{ padding: "3px 8px", whiteSpace: "nowrap" }}
                                       onClick={() => {
                                         setSelectedSessionFilter(s.id);
                                         setSelectedSliceId("latest");
@@ -1502,14 +1529,19 @@ export default function App() {
                                     </button>
                                     <button
                                       className="btn"
-                                      style={{ padding: "2px 8px" }}
+                                      style={{ padding: "3px 8px", whiteSpace: "nowrap" }}
                                       onClick={() => void api.getSessionLogs(s.id).then(setActiveAgentLog)}
                                     >
                                       日志
                                     </button>
-                                    {s.status !== "stopped" && (
-                                      <button className="btn btn-danger" style={{ padding: "2px 8px" }} onClick={() => void api.stopInject(s.id).then(() => refreshHostData(selectedHostId))}>
-                                        <Square size={11} /> 停止
+                                    {(s.status === "stopped" || s.status === "tripped") && (
+                                      <button
+                                        className="btn"
+                                        style={{ padding: "3px 7px", whiteSpace: "nowrap", color: "var(--danger)" }}
+                                        title="移除此历史会话记录"
+                                        onClick={() => void api.deleteSession(s.id).then(() => syncTelemetry(selectedHostId))}
+                                      >
+                                        <Trash2 size={11} />
                                       </button>
                                     )}
                                   </div>

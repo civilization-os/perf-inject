@@ -102,6 +102,7 @@ export function SettingsModal({
   const [presets, setPresets] = useState<PresetBundleSource[]>([]);
   const [userDir, setUserDir] = useState("");
   const [customUrl, setCustomUrl] = useState("");
+  const [archFilter, setArchFilter] = useState<"all" | "amd64" | "arm64">("all");
   const [bundleBusy, setBundleBusy] = useState("");
 
   const [policyDraft, setPolicyDraft] = useState<HealthGuardPolicy | null>(policy);
@@ -347,30 +348,50 @@ export function SettingsModal({
               </div>
 
               <div className="card">
-                <div className="card-title">
-                  <span>通过代理下载其他官方 eBPF 压缩包（可选）</span>
-                </div>
-                {presets.map((p) => (
-                  <div
-                    key={p.id}
-                    style={{
-                      display: "flex",
-                      alignItems: "center",
-                      justifyContent: "space-between",
-                      gap: 10,
-                      padding: "8px 0",
-                      borderBottom: "1px solid var(--border)",
-                    }}
-                  >
-                    <div>
-                      <div className="mono" style={{ fontWeight: 600 }}>{p.name}</div>
-                      <div style={{ fontSize: 11.5, color: "var(--muted)" }}>{p.description}</div>
-                    </div>
-                    <button className="btn" onClick={() => void handleDownloadPreset(p.url, p.name)}>
-                      <Download size={13} /> 下载
+                <div className="card-title" style={{ flexWrap: "wrap", gap: 8 }}>
+                  <span>通过代理下载官方 eBPF 组件（支持 x86_64 与 ARM64）</span>
+                  <div className="segmented">
+                    <button className={`seg-btn ${archFilter === "all" ? "active" : ""}`} onClick={() => setArchFilter("all")}>
+                      全部 ({presets.length})
+                    </button>
+                    <button className={`seg-btn ${archFilter === "amd64" ? "active" : ""}`} onClick={() => setArchFilter("amd64")}>
+                      x86_64 / amd64
+                    </button>
+                    <button className={`seg-btn ${archFilter === "arm64" ? "active" : ""}`} onClick={() => setArchFilter("arm64")}>
+                      ARM64 / aarch64
                     </button>
                   </div>
-                ))}
+                </div>
+                {presets
+                  .filter((p) => archFilter === "all" || p.arch === archFilter)
+                  .map((p) => {
+                    const installed = bundles.some((b) => b.name === p.name);
+                    return (
+                      <div
+                        key={p.id}
+                        style={{
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 10,
+                          padding: "8px 0",
+                          borderBottom: "1px solid var(--border)",
+                        }}
+                      >
+                        <div>
+                          <div style={{ display: "flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                            <span className="mono" style={{ fontWeight: 600 }}>{p.name}</span>
+                            <span className={`pill ${p.arch === "arm64" ? "amber" : "blue"} mono`}>{p.arch}</span>
+                            {installed && <span className="pill green">已下载</span>}
+                          </div>
+                          <div style={{ fontSize: 11.5, color: "var(--muted)", marginTop: 2 }}>{p.description}</div>
+                        </div>
+                        <button className="btn" style={{ whiteSpace: "nowrap" }} onClick={() => void handleDownloadPreset(p.url, p.name)}>
+                          <Download size={13} /> {installed ? "重新下载" : "下载"}
+                        </button>
+                      </div>
+                    );
+                  })}
 
                 <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
                   <input
@@ -470,7 +491,7 @@ export function SettingsModal({
               <div className="card">
                 <div className="card-title">
                   <span>关于 PerfInject Desktop</span>
-                  <span className="pill green mono">v{appVersion || "1.0.5"}</span>
+                  <span className="pill green mono">v{appVersion || "1.0.7"}</span>
                 </div>
                 <p style={{ color: "var(--text-2)", margin: "0 0 10px" }}>
                   面向长周期性能剖析（如 10 小时任务局部飙升归因）的轻量级 eBPF 热注入、健康度防抢占看护、火焰图看板与 AI MCP 桌面工具。

@@ -826,6 +826,55 @@ export class EbpfInjector {
     return session;
   }
 
+  public async restartInjection(
+    sessionId: string,
+    overrides?: { reportIntervalSec?: number; sliceDurationSec?: number }
+  ): Promise<InjectionSession> {
+    const existing = this.sessions.get(sessionId);
+    if (!existing) throw new Error(`未找到注入会话: ${sessionId}`);
+    const host = this.hosts.get(existing.hostId);
+    if (!host) throw new Error(`未找到主机配置: ${existing.hostId}`);
+
+    if (overrides?.reportIntervalSec && overrides.reportIntervalSec >= 1) {
+      existing.reportIntervalSec = Math.round(overrides.reportIntervalSec);
+    }
+    if (overrides?.sliceDurationSec && overrides.sliceDurationSec >= 10) {
+      existing.sliceDurationSec = Math.round(overrides.sliceDurationSec);
+    }
+
+    const bundleName = existing.bundlePath ? path.basename(existing.bundlePath) : undefined;
+    let resolvedBundle = this.bundleManager.resolveBundlePath(bundleName) ?? this.bundleManager.resolveBundlePath();
+    if (!resolvedBundle && host.authType !== "simulated") {
+      throw new Error("未找到可用的 Agent 离线压缩包，请先在「应用设置 → Agent 离线包」下载或导入");
+    }
+    if (resolvedBundle) {
+      existing.bundlePath = resolvedBundle;
+    }
+
+    existing.tunnelLocalPort = this.localBridgePort;
+    existing.status = "running";
+    existing.startedAt = Date.now();
+    existing.stoppedAt = undefined;
+
+    if (host.authType !== "simulated") {
+      await this.deployTarballOverSsh(host.id, existing, bundleName, true);
+    } else {
+      existing.remoteAgentPid = 30000 + Math.floor(Math.random() * 9000);
+    }
+
+    this.sessions.set(existing.id, existing);
+    savePersistedSessions(this.listSessions());
+    return existing;
+  }
+
+  public deleteSession(sessionId: string): boolean {
+    const deleted = this.sessions.delete(sessionId);
+    if (deleted) {
+      savePersistedSessions(this.listSessions());
+    }
+    return deleted;
+  }
+
   private async resolveSessionProcessLanguages(req: InjectionRequest): Promise<SessionProcessLanguage[]> {
     const cached = this.cachedContainers.get(req.hostId) ?? [];
     const matched: SessionProcessLanguage[] = [];
@@ -948,10 +997,13 @@ export class EbpfInjector {
       detail: `远端架构 ${archOut} → 匹配 ${path.basename(archMatched)} (${bundleSizeMb} MB)`,
     });
 
-    // 2. SFTP 上传压缩包
+    // 2. SFTP 上传离线包 / 单文件二进制
     const tUpload = Date.now();
-    const isZip = archMatched.toLowerCase().endsWith(".zip");
-    const remoteArchive = `${session.remoteWorkDir}/${isZip ? "agent.zip" : "agent.tar.gz"}`;
+    const baseName = path.basename(archMatched).toLowerCase();
+    const isZip = baseName.endsWith(".zip");
+    const isTar = baseName.endsWith(".tar.gz") || baseName.endsWith(".tgz");
+    const remoteArchiveName = isZip ? "agent.zip" : isTar ? "agent.tar.gz" : path.basename(archMatched);
+    const remoteArchive = `${session.remoteWorkDir}/${remoteArchiveName}`;
     await this.execRemote(hostId, `mkdir -p ${session.remoteWorkDir}`);
 
     await new Promise<void>((resolve, reject) => {
@@ -994,17 +1046,22 @@ export class EbpfInjector {
     }
 
     // 4. 权限提权包装并拉起 Agent
-    const extractCmd = isZip ? "unzip -o agent.zip" : "tar -xzf agent.tar.gz";
-    const baseName = path.basename(archMatched).toLowerCase();
+    const extractCmd = isZip
+      ? "unzip -o agent.zip"
+      : isTar
+        ? "tar -xzf agent.tar.gz"
+        : `chmod +x '${remoteArchiveName}'`;
     const pidArg = session.pids.length > 0 ? `--pid=${session.pids[0]}` : "";
     const tokenArg = this.localBridgeToken ? `--token=${this.localBridgeToken}` : "";
 
     let startCmd = "";
     if (baseName.includes("parca-agent")) {
       const filterFlag = session.pids.length > 0 ? `--pid=${session.pids.join(",")}` : "";
-      startCmd = `nohup ./parca-agent --http-address=:${session.listenPort} --profiling-duration=10s ${filterFlag} > agent.log 2>&1 & echo $!`;
+      startCmd = `BIN=$(find . -maxdepth 2 -type f -name 'parca-agent*' ! -name '*.tar.gz' ! -name '*.zip' | head -n1); chmod +x "$BIN"; nohup "$BIN" --http-address=:${session.listenPort} --profiling-duration=10s ${filterFlag} > agent.log 2>&1 & echo $!`;
     } else if (baseName.includes("alloy")) {
-      startCmd = `BIN=$(find . -maxdepth 2 -type f -name 'alloy*' | head -n1); chmod +x "$BIN"; nohup "$BIN" run --server.http.listen-addr=127.0.0.1:${session.listenPort} . > agent.log 2>&1 & echo $!`;
+      startCmd = `BIN=$(find . -maxdepth 2 -type f -name 'alloy*' ! -name '*.zip' ! -name '*.tar.gz' | head -n1); chmod +x "$BIN"; nohup "$BIN" run --server.http.listen-addr=127.0.0.1:${session.listenPort} . > agent.log 2>&1 & echo $!`;
+    } else if (baseName.includes("beyla")) {
+      startCmd = `BIN=$(find . -maxdepth 2 -type f -name 'beyla*' ! -name '*.tar.gz' ! -name '*.zip' | head -n1); chmod +x "$BIN"; nohup "$BIN" > agent.log 2>&1 & echo $!`;
     } else {
       startCmd = `chmod +x ./perf-inject-agent; nohup ./perf-inject-agent --session-id=${session.id} --host-id=${hostId} --ingest-url=${ingestUrl} ${tokenArg} ${pidArg} --http-address=:${session.listenPort} --interval=${session.reportIntervalSec} > agent.log 2>&1 & echo $!`;
     }
