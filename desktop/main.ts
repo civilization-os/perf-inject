@@ -214,6 +214,7 @@ ipcMain.handle("desktop:get-state", () => {
     bridgePath: app.isPackaged ? bridgeCmdPath : devIndexPath,
     mcpCommand: app.isPackaged ? bridgeCmdPath : "node",
     mcpArgs: app.isPackaged ? [] : [devIndexPath],
+    wsToken: authToken,
   };
 });
 

@@ -187,17 +187,6 @@ export const PERF_TOOL_DEFINITIONS = [
     },
   },
   {
-    name: "perf_simulate_10h_demo",
-    description: "生成 10 小时任务中局部 2.5 小时飙升的演练样本，用于验证 AI 归因分析与火焰图看板联动",
-    inputSchema: {
-      type: "object",
-      properties: {
-        hostId: { type: "string" },
-        scenario: { type: "string", enum: ["code_anomaly", "business_scaling"] },
-      },
-    },
-  },
-  {
     name: "perf_clear_demo",
     description: "清空当前演示或历史采集数据（指标时间线、飙升窗口、火焰图缓存及健康快照）",
     inputSchema: {
@@ -341,7 +330,9 @@ export async function executePerfTool(
         });
       }
       case "perf_update_health_policy": {
-        return okJson(ctx.healthGuard.updatePolicy(args));
+        const policy = ctx.healthGuard.updatePolicy(args);
+        ctx.bridge.emit("ingested", { policy });
+        return okJson(policy);
       }
       case "perf_list_anomaly_windows": {
         const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
@@ -400,11 +391,6 @@ export async function executePerfTool(
           topFunctions: res.topFunctions,
         });
       }
-      case "perf_simulate_10h_demo": {
-        const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
-        const scenario = args.scenario === "business_scaling" ? "business_scaling" : "code_anomaly";
-        return okJson(await ctx.bridge.simulateTenHourScenario({ hostId, scenario }));
-      }
       case "perf_clear_demo": {
         const hostId = typeof args.hostId === "string" ? args.hostId : undefined;
         ctx.targetMonitor.resetHost(hostId);
@@ -450,7 +436,7 @@ export async function executePerfTool(
 
 export function createPerfMcpServer(ctx: PerfInjectContext, getDashboardUrl: () => string): Server {
   const server = new Server(
-    { name: "perf-inject", version: "1.0.4" },
+    { name: "perf-inject", version: "1.0.5" },
     { capabilities: { tools: {}, resources: {} } }
   );
 

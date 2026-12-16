@@ -104,7 +104,9 @@ export default function App() {
     totalPages: number;
   }>({ slices: [], total: 0, page: 1, totalPages: 1 });
   const [dataVersion, setDataVersion] = useState<number>(0);
+  const [wsConnected, setWsConnected] = useState<boolean>(false);
   const [preflight, setPreflight] = useState<PreflightReport | null>(null);
+  const selectedHostIdRef = useRef<string>("");
   const [systemInfo, setSystemInfo] = useState<SystemInfo | null>(null);
   const [desktopState, setDesktopState] = useState<DesktopBridgeState | null>(null);
   const [opLogs, setOpLogs] = useState<OperationLogEntry[]>([]);
@@ -131,6 +133,44 @@ export default function App() {
   useEffect(() => {
     applyTheme(themeId);
   }, [themeId]);
+
+  useEffect(() => {
+    selectedHostIdRef.current = selectedHostId;
+  }, [selectedHostId]);
+
+  const syncTelemetry = useCallback(async (hostId: string) => {
+    const hRes = await api.getHosts();
+    const validHostId =
+      hostId && hRes.hosts.some((h) => h.id === hostId)
+        ? hostId
+        : hRes.hosts[0]?.id ?? "";
+
+    if (validHostId !== hostId) {
+      setSelectedHostId(validHostId);
+    }
+
+    const [sRes, rRes, hgRes, spRes, sysRes, logRes] = await Promise.all([
+      api.getSessions(),
+      api.getAutoRules(),
+      api.getHealthGuard(),
+      validHostId ? api.getSpikes(validHostId) : Promise.resolve({ spikes: [] }),
+      api.getSystemInfo(),
+      api.getOpLogs(validHostId || undefined),
+    ]);
+
+    setHosts(hRes.hosts);
+    setSessions(sRes.sessions);
+    setAutoRules(rRes.rules);
+    setPolicy(hgRes.policy);
+    setHealthSnapshots(hgRes.snapshots);
+    setSpikes(spRes.spikes);
+    setSystemInfo(sysRes);
+    setOpLogs(logRes.logs);
+    setSelectedSpikeId((prev) =>
+      prev && spRes.spikes.some((s) => s.id === prev) ? prev : undefined
+    );
+    setDataVersion((v) => v + 1);
+  }, []);
 
   const refreshHostData = useCallback(async (hostId: string) => {
     const hRes = await api.getHosts();
@@ -287,22 +327,79 @@ export default function App() {
   ]);
 
   useEffect(() => {
-    const proto = window.location.protocol === "https:" ? "wss" : "ws";
-    const ws = new WebSocket(`${proto}://${window.location.host}/ws`);
-    ws.onmessage = (ev) => {
-      try {
-        const msg = JSON.parse(ev.data);
-        if (msg.event === "bridge:ingested" || msg.event === "bridge:cleared") {
-          void refreshHostData(selectedHostId);
-        } else if (msg.event === "bridge:op_log" && msg.data) {
-          setOpLogs((prev) => [msg.data as OperationLogEntry, ...prev].slice(0, 120));
+    if (window.perfInjectDesktop && !desktopState) {
+      return;
+    }
+    let disposed = false;
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let syncTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleSync = () => {
+      if (syncTimer) return;
+      syncTimer = setTimeout(() => {
+        syncTimer = null;
+        void syncTelemetry(selectedHostIdRef.current);
+      }, 60);
+    };
+
+    const connect = () => {
+      if (disposed) return;
+      const proto = window.location.protocol === "https:" ? "wss" : "ws";
+      const tokenQuery = desktopState?.wsToken ? `?token=${encodeURIComponent(desktopState.wsToken)}` : "";
+      ws = new WebSocket(`${proto}://${window.location.host}/ws${tokenQuery}`);
+
+      ws.onopen = () => {
+        if (disposed) return;
+        setWsConnected(true);
+        void syncTelemetry(selectedHostIdRef.current);
+      };
+
+      ws.onmessage = (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.event === "bridge:ingested" || msg.event === "bridge:cleared") {
+            scheduleSync();
+          } else if (msg.event === "bridge:op_log" && msg.data) {
+            const entry = msg.data as OperationLogEntry;
+            setOpLogs((prev) => {
+              if (prev.some((p) => p.id === entry.id)) return prev;
+              return [entry, ...prev].slice(0, 120);
+            });
+          }
+        } catch {
+          // ignore
         }
+      };
+
+      ws.onclose = () => {
+        setWsConnected(false);
+        if (!disposed) {
+          reconnectTimer = setTimeout(connect, 1500);
+        }
+      };
+
+      ws.onerror = () => {
+        try {
+          ws?.close();
+        } catch {
+          // ignore
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      disposed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (syncTimer) clearTimeout(syncTimer);
+      try {
+        ws?.close();
       } catch {
         // ignore
       }
     };
-    return () => ws.close();
-  }, [selectedHostId, refreshHostData]);
+  }, [desktopState?.wsToken, desktopState, syncTelemetry]);
 
   const groupedHosts = useMemo(() => {
     const groups: Record<EnvironmentTier, HostProfile[]> = {
@@ -359,21 +456,8 @@ export default function App() {
     }
   };
 
-  const handleSimulate = async (scenario: "code_anomaly" | "business_scaling") => {
-    const targetHostId = selectedHostId || "prod-order-01";
-    await runAction("正在生成 10h 离线演练样本...", async () => {
-      const sim = await api.simulate10h(targetHostId, scenario);
-      setSelectedHostId(targetHostId);
-      setSelectedSessionFilter(sim.sessionId);
-      setSelectedSliceId("latest");
-      setSlicePage(1);
-      await refreshHostData(targetHostId);
-      setSelectedSpikeId(sim.spikes[0]?.id);
-    });
-  };
-
   const handleClearDemo = async () => {
-    await runAction("正在清空全部演练与缓存数据...", async () => {
+    await runAction("正在清空全部本地采集缓存数据...", async () => {
       await api.clearDemo();
       setSelectedSpikeId(undefined);
       setSelectedSessionFilter("");
@@ -731,6 +815,13 @@ export default function App() {
 
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               {errorMsg && <span className="pill red">{errorMsg}</span>}
+              <span
+                className={`pill ${wsConnected ? "green" : "amber"}`}
+                title={wsConnected ? "WebSocket 实时事件流已连接，AI 操作与采集合并数据秒级自动推送" : "WebSocket 实时事件流重连中"}
+              >
+                <span className={`dot ${wsConnected ? "green" : "amber"}`} />
+                {wsConnected ? "实时事件流" : "重连中"}
+              </span>
               <button className="btn" onClick={() => void handlePreflight()}>
                 <ShieldCheck size={13.5} color="var(--primary)" /> 内核预检
               </button>
@@ -801,9 +892,6 @@ export default function App() {
                     )}
                     <button className="btn" onClick={() => setSettingsOpen(true)}>
                       <Settings size={14} /> 配置网络代理 / 管理 Agent 包
-                    </button>
-                    <button className="btn" onClick={() => void handleSimulate("code_anomaly")}>
-                      <Play size={14} /> 离线演练 10h 故障归因
                     </button>
                   </div>
                 </div>
@@ -1511,10 +1599,6 @@ export default function App() {
         appVersion={desktopState?.version}
         policy={policy}
         onPolicySaved={(p) => setPolicy(p)}
-        onSimulated={async () => {
-          setSettingsOpen(false);
-          await handleSimulate("code_anomaly");
-        }}
         onCleared={async () => {
           setSettingsOpen(false);
           await handleClearDemo();

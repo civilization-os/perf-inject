@@ -15,7 +15,6 @@ interface SettingsModalProps {
   appVersion?: string;
   policy: HealthGuardPolicy | null;
   onPolicySaved: (p: HealthGuardPolicy) => void;
-  onSimulated: () => Promise<void>;
   onCleared: () => Promise<void>;
   onBundlesChanged: () => void;
 }
@@ -85,7 +84,6 @@ export function SettingsModal({
   appVersion,
   policy,
   onPolicySaved,
-  onSimulated,
   onCleared,
   onBundlesChanged,
 }: SettingsModalProps) {
@@ -205,7 +203,7 @@ export function SettingsModal({
               <Download size={13.5} /> Agent 离线包 ({bundles.length})
             </button>
             <button className={`seg-btn ${tab === "guard" ? "active" : ""}`} onClick={() => setTab("guard")}>
-              <ShieldCheck size={13.5} /> 看护策略与演练
+              <ShieldCheck size={13.5} /> 看护策略与数据管理
             </button>
             <button className={`seg-btn ${tab === "about" ? "active" : ""}`} onClick={() => setTab("about")}>
               <Info size={13.5} /> 关于与支持语言
@@ -456,14 +454,11 @@ export function SettingsModal({
 
               <div className="card">
                 <div className="card-title">
-                  <span>离线演练与数据清理</span>
+                  <span>本机采集数据清理</span>
                 </div>
                 <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-                  <button className="btn" onClick={() => void onSimulated()}>
-                    生成 10h 异常演练样本
-                  </button>
                   <button className="btn btn-danger" onClick={() => void onCleared()}>
-                    <Trash2 size={13} /> 清空全部数据与演练主机
+                    <Trash2 size={13} /> 清空本机采集切片与缓存
                   </button>
                 </div>
               </div>
@@ -475,7 +470,7 @@ export function SettingsModal({
               <div className="card">
                 <div className="card-title">
                   <span>关于 PerfInject Desktop</span>
-                  <span className="pill green mono">v{appVersion || "1.0.2"}</span>
+                  <span className="pill green mono">v{appVersion || "1.0.5"}</span>
                 </div>
                 <p style={{ color: "var(--text-2)", margin: "0 0 10px" }}>
                   面向长周期性能剖析（如 10 小时任务局部飙升归因）的轻量级 eBPF 热注入、健康度防抢占看护、火焰图看板与 AI MCP 桌面工具。

@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import zlib from "node:zlib";
 import { afterAll, describe, expect, it } from "vitest";
+import { WebSocket } from "ws";
 import { createPerfInjectContext } from "./runtime.js";
 import { loadAppSettings, saveAppSettings } from "./settingsStore.js";
 import { detectProcessLanguage } from "./injector/languageDetector.js";
@@ -472,5 +473,46 @@ describe("PerfInject Core", () => {
 
     const ctx2 = createTestContext();
     expect(ctx2.injector.listAutoRules().some((r) => r.id === "rule-cpu-85")).toBe(true);
+  });
+
+  it("WebSocket 支持 Bearer Header 与 ?token 鉴权并实时推送 bridge:ingested 事件流", async () => {
+    const ctx = createTestContext();
+    const token = "secret-ws-token";
+    const srv = await startPerfHttpServer(ctx, { port: 14596, authToken: token });
+    try {
+      const events: string[] = [];
+      await new Promise<void>((resolve, reject) => {
+        const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/ws?token=${token}`);
+        ws.on("error", reject);
+        ws.on("message", (raw) => {
+          const parsed = JSON.parse(raw.toString("utf-8")) as { event: string };
+          events.push(parsed.event);
+          if (parsed.event === "bridge:hello") {
+            ctx.bridge.emit("ingested", { test: true });
+          } else if (parsed.event === "bridge:ingested") {
+            ws.close();
+            resolve();
+          }
+        });
+      });
+      expect(events).toContain("bridge:hello");
+      expect(events).toContain("bridge:ingested");
+
+      await new Promise<void>((resolve, reject) => {
+        const ws2 = new WebSocket(`ws://127.0.0.1:${srv.port}/ws`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        ws2.on("error", reject);
+        ws2.on("message", (raw) => {
+          const parsed = JSON.parse(raw.toString("utf-8")) as { event: string };
+          if (parsed.event === "bridge:hello") {
+            ws2.close();
+            resolve();
+          }
+        });
+      });
+    } finally {
+      await srv.close();
+    }
   });
 });

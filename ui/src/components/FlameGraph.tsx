@@ -80,7 +80,7 @@ export function FlameGraph({ tree, mode }: FlameGraphProps) {
           background: "rgba(8, 13, 24, 0.5)",
         }}
       >
-        暂无调用栈样本，可点击顶部「演练」或先对容器/线程注入 eBPF Agent
+        暂无调用栈样本，请先在「容器两级探测与注入」对目标容器或进程启动 eBPF Agent
       </div>
     );
   }

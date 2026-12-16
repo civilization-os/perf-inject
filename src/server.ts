@@ -142,7 +142,14 @@ export async function startPerfHttpServer(
   wss.on("connection", (ws, req) => {
     const reqUrl = new URL(req.url || "/ws", "http://127.0.0.1");
     const wsToken = reqUrl.searchParams.get("token") || "";
-    if (authToken && wsToken !== authToken) {
+    const headerOk = Boolean(req.headers.authorization && isAuthorized(req, authToken));
+    const queryOk = (() => {
+      if (!authToken) return true;
+      const a = Buffer.from(wsToken, "utf-8");
+      const b = Buffer.from(authToken, "utf-8");
+      return a.length === b.length && timingSafeEqual(a, b);
+    })();
+    if (authToken && !headerOk && !queryOk) {
       ws.close(4401, "Unauthorized");
       return;
     }
@@ -301,6 +308,7 @@ async function handleApiRequest(
   if (method === "POST" && pathname === "/api/hosts") {
     const body = await readJsonBody<Omit<HostProfile, "connected">>(req);
     const saved = ctx.injector.upsertHost(body);
+    ctx.bridge.emit("ingested", { host: saved });
     sendJson(res, 200, { host: saved });
     return;
   }
@@ -368,6 +376,7 @@ async function handleApiRequest(
     }
     const session = await ctx.injector.startInjection(body);
     ctx.targetMonitor.configureSessionSlice(session.id, session.sliceDurationSec);
+    ctx.bridge.emit("ingested", { session });
     sendJson(res, 200, { session });
     return;
   }
@@ -375,6 +384,7 @@ async function handleApiRequest(
   if (method === "POST" && pathname === "/api/inject/stop") {
     const body = await readJsonBody<{ sessionId: string; cleanup?: boolean }>(req);
     const session = await ctx.injector.stopInjection(body.sessionId, body.cleanup ?? true);
+    ctx.bridge.emit("ingested", { stopped: session });
     sendJson(res, 200, { session });
     return;
   }
@@ -387,6 +397,7 @@ async function handleApiRequest(
   if (method === "POST" && pathname === "/api/auto-rules") {
     const body = await readJsonBody<AutoScriptRule>(req);
     const rule = ctx.injector.upsertAutoRule(body);
+    ctx.bridge.emit("ingested", { rule });
     sendJson(res, 200, { rule });
     return;
   }
@@ -413,6 +424,7 @@ async function handleApiRequest(
     const policy = ctx.healthGuard.updatePolicy(patch);
     const current = loadAppSettings();
     saveAppSettings({ ...current, healthPolicy: policy });
+    ctx.bridge.emit("ingested", { policy });
     sendJson(res, 200, { policy });
     return;
   }

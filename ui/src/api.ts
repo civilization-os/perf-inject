@@ -340,6 +340,7 @@ export interface DesktopBridgeState {
   bridgePath: string;
   mcpCommand: string;
   mcpArgs: string[];
+  wsToken?: string;
 }
 
 declare global {
@@ -497,11 +498,6 @@ export const api = {
       `/api/flamegraph?${q.toString()}`
     );
   },
-  simulate10h: (hostId: string, scenario: "code_anomaly" | "business_scaling") =>
-    request<{ sessionId: string; totalPoints: number; spikes: SpikeWindow[] }>("/api/demo/simulate-10h", {
-      method: "POST",
-      body: JSON.stringify({ hostId, scenario }),
-    }),
   clearDemo: (hostId?: string) =>
     request<{ ok: boolean }>("/api/demo/clear", {
       method: "POST",
