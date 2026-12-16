@@ -907,7 +907,18 @@ export default function App() {
             </div>
 
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              {errorMsg && <span className="pill red">{errorMsg}</span>}
+              {errorMsg && (
+                <span className="pill red" style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
+                  <span>{errorMsg}</span>
+                  <button
+                    onClick={() => setErrorMsg("")}
+                    style={{ background: "transparent", border: "none", color: "inherit", cursor: "pointer", padding: 0, lineHeight: 1 }}
+                    title="关闭提示"
+                  >
+                    ×
+                  </button>
+                </span>
+              )}
               <span
                 className={`pill ${wsConnected ? "green" : "amber"}`}
                 title={wsConnected ? "WebSocket 实时事件流已连接，AI 操作与采集合并数据秒级自动推送" : "WebSocket 实时事件流重连中"}

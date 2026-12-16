@@ -37,11 +37,13 @@ import {
 export class EbpfInjector {
   private hosts = new Map<string, HostProfile>();
   private clients = new Map<string, Client>();
+  private connectingPromises = new Map<string, Promise<HostProfile>>();
   private sessions = new Map<string, InjectionSession>();
   private autoRules = new Map<string, AutoScriptRule>();
   private cachedContainers = new Map<string, ContainerNode[]>();
   private reverseTunnels = new Map<string, { hostId: string; remotePort: number }>();
   private remoteUids = new Map<string, number>();
+  private remoteArches = new Map<string, string>();
   private opLogs: OperationLogEntry[] = [];
   private opLogListener?: (entry: OperationLogEntry) => void;
   private localBridgePort = 14580;
@@ -181,6 +183,23 @@ export class EbpfInjector {
     return rule;
   }
 
+  private evictClient(hostId: string, client?: Client) {
+    const current = this.clients.get(hostId);
+    if (!current || (client && current !== client)) return;
+    this.clients.delete(hostId);
+    try {
+      current.end();
+    } catch {
+      // ignore
+    }
+  }
+
+  private isClientHealthy(client: Client | undefined): client is Client {
+    if (!client) return false;
+    const sock = (client as unknown as { _sock?: { destroyed?: boolean } })._sock;
+    return !(sock && sock.destroyed);
+  }
+
   public async connectHost(hostId: string): Promise<HostProfile> {
     const host = this.hosts.get(hostId);
     if (!host) throw new Error(`未找到主机配置: ${hostId}`);
@@ -192,38 +211,62 @@ export class EbpfInjector {
     }
 
     const existing = this.clients.get(hostId);
-    if (existing) {
+    if (this.isClientHealthy(existing)) {
       host.connected = true;
       return host;
     }
+    if (existing) {
+      this.evictClient(hostId, existing);
+    }
 
-    const client = new Client();
-    await new Promise<void>((resolve, reject) => {
-      client
-        .on("ready", () => resolve())
-        .on("error", (err) => reject(err))
-        .connect({
-          host: host.host,
-          port: host.port,
-          username: host.username,
-          password: host.password,
-          privateKey: host.privateKeyPath ? fs.readFileSync(host.privateKeyPath) : undefined,
-          readyTimeout: 10_000,
-        });
-    });
+    const inflight = this.connectingPromises.get(hostId);
+    if (inflight) return inflight;
 
-    this.clients.set(hostId, client);
-    host.connected = true;
-    host.lastCheckedAt = Date.now();
-    this.emitOpLog({
-      hostId,
-      actor: "system",
-      stage: "SSH 通道连接",
-      status: "ok",
-      command: `ssh ${host.username}@${host.host}:${host.port}`,
-      detail: `SSH 会话已建立（认证方式: ${host.authType}）`,
-    });
-    return host;
+    const connectTask = (async () => {
+      const client = new Client();
+      await new Promise<void>((resolve, reject) => {
+        client
+          .on("ready", () => resolve())
+          .on("error", (err) => {
+            this.evictClient(hostId, client);
+            reject(err);
+          })
+          .connect({
+            host: host.host,
+            port: host.port,
+            username: host.username,
+            password: host.password,
+            privateKey: host.privateKeyPath ? fs.readFileSync(host.privateKeyPath) : undefined,
+            readyTimeout: 12_000,
+            keepaliveInterval: 10_000,
+            keepaliveCountMax: 3,
+          });
+      });
+
+      client.on("close", () => this.evictClient(hostId, client));
+      client.on("end", () => this.evictClient(hostId, client));
+      client.on("error", () => this.evictClient(hostId, client));
+
+      this.clients.set(hostId, client);
+      host.connected = true;
+      host.lastCheckedAt = Date.now();
+      this.emitOpLog({
+        hostId,
+        actor: "system",
+        stage: "SSH 通道连接",
+        status: "ok",
+        command: `ssh ${host.username}@${host.host}:${host.port}`,
+        detail: `SSH 会话已建立（认证方式: ${host.authType}，Keepalive 已开启）`,
+      });
+      return host;
+    })();
+
+    this.connectingPromises.set(hostId, connectTask);
+    try {
+      return await connectTask;
+    } finally {
+      this.connectingPromises.delete(hostId);
+    }
   }
 
   private async ensurePrivilegeWrapped(
@@ -239,7 +282,7 @@ export class EbpfInjector {
 
     let uid = this.remoteUids.get(hostId);
     if (uid === undefined) {
-      const uidRaw = (await this.execRemote(hostId, "id -u", 5_000)).trim();
+      const uidRaw = (await this.execRemote(hostId, "id -u", 10_000)).trim();
       uid = Number(uidRaw);
       if (Number.isFinite(uid)) this.remoteUids.set(hostId, uid);
     }
@@ -275,7 +318,7 @@ export class EbpfInjector {
     }
 
     // sudo / auto 模式：优先试免密 sudo -n，否则走 sudo -S
-    const canNoPass = (await this.execRemote(hostId, "sudo -n true 2>/dev/null && echo OK || echo NEED_PASS", 4_000)).trim() === "OK";
+    const canNoPass = (await this.execRemote(hostId, "sudo -n true 2>/dev/null && echo OK || echo NEED_PASS", 8_000)).trim() === "OK";
     if (canNoPass) {
       this.emitOpLog({
         hostId,
@@ -321,37 +364,72 @@ export class EbpfInjector {
     return { execCmd: rawCmd, displayCmd: rawCmd, privilegeLabel: `普通用户 uid=${uid}` };
   }
 
-  private execRemote(hostId: string, command: string, timeoutMs = 10_000): Promise<string> {
-    const client = this.clients.get(hostId);
+  private async execRemote(
+    hostId: string,
+    command: string,
+    timeoutMs = 12_000,
+    allowReconnectRetry = true
+  ): Promise<string> {
+    let client = this.clients.get(hostId);
+    if (!this.isClientHealthy(client)) {
+      await this.connectHost(hostId);
+      client = this.clients.get(hostId);
+    }
     if (!client) {
       throw new Error(`SSH 会话未连接: ${hostId}`);
     }
-    return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`远程命令超时 (${timeoutMs}ms)`)), timeoutMs);
-      client.exec(command, (err, stream) => {
-        if (err) {
-          clearTimeout(timer);
-          reject(err);
-          return;
-        }
-        let stdout = "";
-        let stderr = "";
-        stream.on("data", (d: Buffer) => {
-          stdout += d.toString("utf-8");
-        });
-        stream.stderr.on("data", (d: Buffer) => {
-          stderr += d.toString("utf-8");
-        });
-        stream.on("close", (code: number) => {
-          clearTimeout(timer);
-          if (code !== 0 && !stdout.trim() && stderr.trim()) {
-            reject(new Error(stderr.trim()));
-          } else {
-            resolve(stdout);
+
+    try {
+      return await new Promise<string>((resolve, reject) => {
+        let activeStream: { destroy?: () => void } | null = null;
+        const timer = setTimeout(() => {
+          try {
+            activeStream?.destroy?.();
+          } catch {
+            // ignore
           }
+          reject(new Error(`远程命令超时 (${timeoutMs}ms)`));
+        }, timeoutMs);
+
+        client!.exec(command, (err, stream) => {
+          if (err) {
+            clearTimeout(timer);
+            reject(err);
+            return;
+          }
+          activeStream = stream;
+          let stdout = "";
+          let stderr = "";
+          stream.on("data", (d: Buffer) => {
+            stdout += d.toString("utf-8");
+          });
+          stream.stderr.on("data", (d: Buffer) => {
+            stderr += d.toString("utf-8");
+          });
+          stream.on("close", (code: number) => {
+            clearTimeout(timer);
+            if (code !== 0 && !stdout.trim() && stderr.trim()) {
+              reject(new Error(stderr.trim()));
+            } else {
+              resolve(stdout);
+            }
+          });
         });
       });
-    });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isChannelOrTimeout =
+        msg.includes("超时") ||
+        msg.includes("Not connected") ||
+        msg.includes("Channel open failure") ||
+        msg.includes("ECONNRESET");
+      if (allowReconnectRetry && isChannelOrTimeout) {
+        this.evictClient(hostId, client);
+        await this.connectHost(hostId);
+        return await this.execRemote(hostId, command, Math.max(timeoutMs, 15_000), false);
+      }
+      throw err;
+    }
   }
 
   /**
@@ -485,6 +563,15 @@ export class EbpfInjector {
     const t0 = Date.now();
     // 精准按容器 PID Namespace + K8s Pod 标签 + 关键进程细节 (FD / 监听端口 / cmdline) 探测
     const rawScript = `
+      ALL_SS=$(ss -lntp 2>/dev/null || true)
+      ALL_NS=$(ls -l /proc/[0-9]*/ns/pid 2>/dev/null | awk '{for(i=1;i<=NF;i++) if($i~/^\\/proc\\/[0-9]+\\/ns\\/pid$/){split($i,a,"/"); print a[3], $NF; break}}' || true)
+
+      find_ns_pids() {
+        local tns="$1"
+        [ -n "$tns" ] || return 0
+        printf '%s\\n' "$ALL_NS" | awk -v ns="$tns" '$2==ns {print $1}' | paste -sd' ' -
+      }
+
       emit_proc_details() {
         local pids="$1"
         for p in $pids; do
@@ -493,7 +580,7 @@ export class EbpfInjector {
           [ -n "$pinfo" ] || continue
           local cmd=$(tr '\\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | tr '|' ' ')
           local fdc=$(ls -1 "/proc/$p/fd" 2>/dev/null | wc -l)
-          local ports=$(ss -lntp 2>/dev/null | awk -v pid="pid=$p," '$0 ~ pid {print $4}' | paste -sd, -)
+          local ports=$(printf '%s\\n' "$ALL_SS" | awk -v pid="pid=$p," '$0 ~ pid {print $4}' | paste -sd, -)
           echo "PROC_META|$p|$pinfo|$fdc|$ports|$cmd"
           ps -L -p "$p" -o tid=,pcpu=,stat=,comm= --no-headers 2>/dev/null | head -n 40 | awk -v pid="$p" '{print "THREAD|"pid"|"$1"|"$2"|"$3"|"$4}'
         done
@@ -505,15 +592,8 @@ export class EbpfInjector {
           rootpid=$(echo "$meta" | cut -d'|' -f1)
           echo "CONTAINER|docker|$cid|$cname|$cimg|$cstatus|$meta"
           if [ -n "$rootpid" ] && [ "$rootpid" != "0" ]; then
-            target_ns=$(readlink "/proc/$rootpid/ns/pid" 2>/dev/null)
-            cpids=""
-            for pdir in /proc/[0-9]*; do
-              p=\${pdir##*/}
-              pns=$(readlink "$pdir/ns/pid" 2>/dev/null)
-              if [ -n "$target_ns" ] && [ "$pns" = "$target_ns" ]; then
-                cpids="$cpids $p"
-              fi
-            done
+            target_ns=$(ls -l "/proc/$rootpid/ns/pid" 2>/dev/null | awk '{print $NF}')
+            cpids=$(find_ns_pids "$target_ns")
             emit_proc_details "$cpids"
           fi
         done
@@ -525,12 +605,8 @@ export class EbpfInjector {
           rootpid=$(crictl inspect --output go-template --template '{{.info.pid}}' "$cid" 2>/dev/null)
           echo "CONTAINER|containerd|$cid|$cname|$img|$state|$rootpid|$attempt||$podname|$ns|$cname|0|0|$created"
           if [ -n "$rootpid" ] && [ "$rootpid" != "0" ]; then
-            target_ns=$(readlink "/proc/$rootpid/ns/pid" 2>/dev/null)
-            cpids=""
-            for pdir in /proc/[0-9]*; do
-              p=\${pdir##*/}
-              [ "$(readlink "$pdir/ns/pid" 2>/dev/null)" = "$target_ns" ] && cpids="$cpids $p"
-            done
+            target_ns=$(ls -l "/proc/$rootpid/ns/pid" 2>/dev/null | awk '{print $NF}')
+            cpids=$(find_ns_pids "$target_ns")
             emit_proc_details "$cpids"
           fi
         done
@@ -966,13 +1042,16 @@ export class EbpfInjector {
       detail: `触发源: ${session.triggeredBy} · 目标容器: ${session.containerName || "宿主机"} · PID: ${session.pids.join(",") || "自动锁定"}`,
     });
 
-    if (!this.clients.has(hostId)) {
+    if (!this.isClientHealthy(this.clients.get(hostId))) {
       await this.connectHost(hostId);
     }
-    const client = this.clients.get(hostId)!;
 
-    // 1. 探测远端架构并匹配压缩包
-    const archOut = (await this.execRemote(hostId, "uname -m", 5_000)).trim();
+    // 1. 探测远端架构并匹配压缩包（支持缓存命中免等）
+    let archOut = this.remoteArches.get(hostId);
+    if (!archOut) {
+      archOut = (await this.execRemote(hostId, "uname -m", 12_000)).trim();
+      if (archOut) this.remoteArches.set(hostId, archOut);
+    }
     const archMatched = this.bundleManager.resolveBundlePath(preferredBundleName, archOut);
     if (!archMatched || !fs.existsSync(archMatched)) {
       this.emitOpLog({
@@ -1005,9 +1084,13 @@ export class EbpfInjector {
     const remoteArchiveName = isZip ? "agent.zip" : isTar ? "agent.tar.gz" : path.basename(archMatched);
     const remoteArchive = `${session.remoteWorkDir}/${remoteArchiveName}`;
     await this.execRemote(hostId, `mkdir -p ${session.remoteWorkDir}`);
+    const activeClient = this.clients.get(hostId);
+    if (!activeClient) {
+      throw new Error(`SSH 会话未就绪: ${hostId}`);
+    }
 
     await new Promise<void>((resolve, reject) => {
-      client.sftp((err, sftp) => {
+      activeClient.sftp((err, sftp) => {
         if (err) return reject(err);
         const readStream = fs.createReadStream(archMatched);
         const writeStream = sftp.createWriteStream(remoteArchive, { mode: 0o644 });
@@ -1032,7 +1115,7 @@ export class EbpfInjector {
     // 3. 建立 SSH 反向隧道
     let ingestUrl = `http://127.0.0.1:${this.localBridgePort}/api/bridge/ingest`;
     if (useReverseTunnel) {
-      const remoteTunnelPort = await this.openReverseTunnel(client, session.id, hostId);
+      const remoteTunnelPort = await this.openReverseTunnel(activeClient, session.id, hostId);
       ingestUrl = `http://127.0.0.1:${remoteTunnelPort}/api/bridge/ingest`;
       this.emitOpLog({
         hostId,
