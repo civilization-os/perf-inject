@@ -229,14 +229,30 @@ describe("PerfInject Core", () => {
     expect(readActiveDesktopRuntime()).toBeNull();
   });
 
-  it("支持读取注入会话远程日志与操作审计日志列表", async () => {
+  it("支持读取注入会话远程日志、操作审计日志与目标进程语言关联", async () => {
     const ctx = createPerfInjectContext();
     ctx.injector.ensureSimulatedHost("prod-order-01");
+    await ctx.injector.discoverContainers("prod-order-01");
     const session = await ctx.injector.startInjection({
       hostId: "prod-order-01",
       mode: "ai",
+      pids: [10842],
       triggeredBy: "AI-MCP",
     });
+    expect(session.targetProcesses?.[0]?.language).toBe("go");
+    const ingested = ctx.bridge.ingest({
+      sessionId: session.id,
+      hostId: "prod-order-01",
+      pid: 10842,
+      processName: "order-engine",
+      cpuPercent: 32,
+      memMb: 2048,
+      activeThreads: 12,
+      agentCpuPercent: 0.6,
+      agentMemMb: 40,
+      hostIdlePercent: 60,
+    });
+    expect(ingested.metric.language).toBe("go");
     const logRes = await ctx.injector.getRemoteAgentLog(session.id, 20);
     expect(logRes.sessionId).toBe(session.id);
     expect(logRes.content).toContain("perf-inject-agent");

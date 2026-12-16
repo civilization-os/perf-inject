@@ -13,6 +13,7 @@ import type {
   OperationLogEntry,
   PreflightReport,
   ProcessInContainer,
+  SessionProcessLanguage,
   ThreadInfo,
 } from "../types.js";
 import { detectProcessLanguage } from "./languageDetector.js";
@@ -775,6 +776,8 @@ export class EbpfInjector {
       resolvedBundle = path.join(this.bundlesDir, "perf-inject-agent_linux_amd64.tar.gz");
     }
 
+    const targetProcesses = await this.resolveSessionProcessLanguages(req);
+
     const session: InjectionSession = {
       id: sessionId,
       hostId: req.hostId,
@@ -783,6 +786,7 @@ export class EbpfInjector {
       containerName: req.containerName,
       pids: req.pids ?? [],
       tids: req.tids ?? [],
+      targetProcesses,
       sampleRateHz,
       remoteWorkDir,
       listenPort,
@@ -801,6 +805,58 @@ export class EbpfInjector {
 
     this.sessions.set(session.id, session);
     return session;
+  }
+
+  private async resolveSessionProcessLanguages(req: InjectionRequest): Promise<SessionProcessLanguage[]> {
+    const cached = this.cachedContainers.get(req.hostId) ?? [];
+    const matched: SessionProcessLanguage[] = [];
+    const seenPid = new Set<number>();
+
+    for (const c of cached) {
+      const containerMatches = !req.containerId || c.id === req.containerId || c.name === req.containerName;
+      if (!containerMatches) continue;
+      for (const p of c.processes) {
+        if (req.pids && req.pids.length > 0 && !req.pids.includes(p.pid)) continue;
+        if (seenPid.has(p.pid)) continue;
+        seenPid.add(p.pid);
+        matched.push({
+          pid: p.pid,
+          comm: p.comm,
+          language: p.languageProbe.language,
+          readiness: p.languageProbe.readiness,
+          warnings: p.languageProbe.warnings,
+        });
+      }
+    }
+
+    const host = this.hosts.get(req.hostId);
+    if (matched.length === 0 && host && host.authType !== "simulated" && req.pids && req.pids.length > 0) {
+      try {
+        if (!this.clients.has(req.hostId)) {
+          await this.connectHost(req.hostId);
+        }
+        const p = req.pids[0];
+        const raw = await this.execRemote(
+          req.hostId,
+          `comm=$(cat /proc/${p}/comm 2>/dev/null); cmd=$(tr '\\0' ' ' < /proc/${p}/cmdline 2>/dev/null); echo "$comm|$cmd"`,
+          4_000
+        );
+        const [comm, ...rest] = raw.trim().split("|");
+        if (comm) {
+          const probe = detectProcessLanguage({ comm, cmdline: rest.join("|") });
+          matched.push({
+            pid: p,
+            comm,
+            language: probe.language,
+            readiness: probe.readiness,
+            warnings: probe.warnings,
+          });
+        }
+      } catch {
+        // ignore lightweight fallback failure
+      }
+    }
+    return matched;
   }
 
   private async openReverseTunnel(client: Client, sessionId: string, hostId: string): Promise<number> {

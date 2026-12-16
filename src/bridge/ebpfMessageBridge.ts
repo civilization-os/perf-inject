@@ -69,12 +69,16 @@ export class EbpfMessageBridge extends EventEmitter {
     }
 
     // 2. 再由目标监控器更新长程指标与 2~3 小时异常飙升切片
+    const matchedLang =
+      session?.targetProcesses?.find((p) => p.pid === payload.pid) ?? session?.targetProcesses?.[0];
     const { metric, openedSpike, closedSpike } = this.targetMonitor.record({
       timestamp,
       hostId: payload.hostId,
       sessionId: payload.sessionId,
       pid: payload.pid,
       processName: payload.processName,
+      language: matchedLang?.language,
+      readiness: matchedLang?.readiness,
       cpuPercent: payload.cpuPercent,
       memMb: payload.memMb,
       activeThreads: payload.activeThreads,

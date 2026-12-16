@@ -123,6 +123,14 @@ export interface ContainerNode {
   processes: ProcessInContainer[];
 }
 
+export interface SessionProcessLanguage {
+  pid: number;
+  comm: string;
+  language: string;
+  readiness: "full" | "partial" | "limited";
+  warnings: string[];
+}
+
 export interface InjectionSession {
   id: string;
   hostId: string;
@@ -130,6 +138,7 @@ export interface InjectionSession {
   containerName?: string;
   pids: number[];
   tids: number[];
+  targetProcesses?: SessionProcessLanguage[];
   sampleRateHz: number;
   listenPort: number;
   tunnelLocalPort?: number;
@@ -178,6 +187,8 @@ export interface TargetMetricPoint {
   sessionId: string;
   pid: number;
   processName: string;
+  language?: string;
+  readiness?: "full" | "partial" | "limited";
   cpuPercent: number;
   memMb: number;
   activeThreads: number;

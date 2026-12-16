@@ -64,7 +64,7 @@ const ENV_META: Record<EnvironmentTier, { label: string; color: string }> = {
 
 function formatTime(ts: number) {
   const d = new Date(ts);
-  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
 }
 
 export default function App() {
@@ -707,8 +707,20 @@ export default function App() {
                 <div className="grid-2">
                   <section className="card">
                     <div className="card-title">
-                      <span>任务资源趋势（自动切片异常飙升窗口）</span>
-                      <span className="pill blue mono">{metrics[0]?.processName ?? "agent"}</span>
+                      <span>任务 CPU 与内存趋势（自动切片异常飙升窗口）</span>
+                      <span style={{ display: "inline-flex", alignItems: "center", gap: 6, flexWrap: "wrap" }}>
+                        {metrics[metrics.length - 1] && (
+                          <span className="pill green mono">
+                            CPU {metrics[metrics.length - 1].cpuPercent.toFixed(1)}% · Mem {metrics[metrics.length - 1].memMb.toFixed(0)}MB
+                          </span>
+                        )}
+                        {metrics[0]?.language && (
+                          <span className={`pill ${metrics[0].readiness === "full" ? "green" : metrics[0].readiness === "partial" ? "amber" : "blue"} mono`}>
+                            {metrics[0].language.toUpperCase()}
+                          </span>
+                        )}
+                        <span className="pill blue mono">{metrics[0]?.processName ?? "agent"}</span>
+                      </span>
                     </div>
                     <div style={{ width: "100%", height: 220 }}>
                       <ResponsiveContainer>
@@ -718,10 +730,15 @@ export default function App() {
                               <stop offset="5%" stopColor="#38bdf8" stopOpacity={0.35} />
                               <stop offset="95%" stopColor="#38bdf8" stopOpacity={0.02} />
                             </linearGradient>
+                            <linearGradient id="memAreaGrad" x1="0" y1="0" x2="0" y2="1">
+                              <stop offset="5%" stopColor="#2dd4bf" stopOpacity={0.25} />
+                              <stop offset="95%" stopColor="#2dd4bf" stopOpacity={0.01} />
+                            </linearGradient>
                           </defs>
                           <CartesianGrid strokeDasharray="3 3" stroke="var(--border)" vertical={false} />
-                          <XAxis dataKey="timeLabel" stroke="var(--muted)" fontSize={11} tickLine={false} axisLine={false} />
-                          <YAxis stroke="var(--muted)" fontSize={11} domain={[0, 100]} unit="%" tickLine={false} axisLine={false} width={38} />
+                          <XAxis dataKey="timeLabel" stroke="var(--muted)" fontSize={11} tickLine={false} axisLine={false} minTickGap={18} />
+                          <YAxis yAxisId="left" stroke="#38bdf8" fontSize={11} domain={[0, 100]} unit="%" tickLine={false} axisLine={false} width={38} />
+                          <YAxis yAxisId="right" orientation="right" stroke="#2dd4bf" fontSize={11} domain={["auto", "auto"]} unit="MB" tickLine={false} axisLine={false} width={56} />
                           <Tooltip
                             contentStyle={{
                               background: "var(--card)",
@@ -731,11 +748,23 @@ export default function App() {
                             }}
                           />
                           {spikeChartRange && (
-                            <ReferenceArea x1={spikeChartRange.x1} x2={spikeChartRange.x2} fill="#f43f5e" fillOpacity={0.14} />
+                            <ReferenceArea yAxisId="left" x1={spikeChartRange.x1} x2={spikeChartRange.x2} fill="#f43f5e" fillOpacity={0.14} />
                           )}
-                          <Area type="monotone" dataKey="cpu" name="CPU%" stroke="#38bdf8" strokeWidth={2} fill="url(#cpuAreaGrad)" />
+                          <Area yAxisId="left" type="monotone" dataKey="cpu" name="CPU (%)" stroke="#38bdf8" strokeWidth={2} fill="url(#cpuAreaGrad)" isAnimationActive={false} />
+                          <Area yAxisId="right" type="monotone" dataKey="mem" name="内存 (MB)" stroke="#2dd4bf" strokeWidth={2} fill="url(#memAreaGrad)" isAnimationActive={false} />
                         </AreaChart>
                       </ResponsiveContainer>
+                    </div>
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginTop: 8, fontSize: 11, color: "var(--muted)" }}>
+                      <div style={{ display: "flex", gap: 14 }}>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                          <span className="dot" style={{ background: "#38bdf8" }} /> CPU 占用 (%)
+                        </span>
+                        <span style={{ display: "inline-flex", alignItems: "center", gap: 5 }}>
+                          <span className="dot" style={{ background: "#2dd4bf" }} /> 内存 RSS (MB)
+                        </span>
+                      </div>
+                      <span className="mono">共 {metrics.length} 个样本</span>
                     </div>
 
                     <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
@@ -1002,12 +1031,31 @@ export default function App() {
                       ) : (
                         <table className="data-table">
                           <thead>
-                            <tr><th>会话</th><th>模式</th><th>状态</th><th>操作</th></tr>
+                            <tr><th>会话 / 目标语言</th><th>模式</th><th>状态</th><th>操作</th></tr>
                           </thead>
                           <tbody>
                             {sessions.map((s) => (
                               <tr key={s.id}>
-                                <td className="mono">{s.id}</td>
+                                <td>
+                                  <div className="mono">{s.id}</div>
+                                  {s.targetProcesses && s.targetProcesses.length > 0 ? (
+                                    <div style={{ display: "flex", gap: 4, flexWrap: "wrap", marginTop: 3 }}>
+                                      {s.targetProcesses.slice(0, 2).map((tp) => (
+                                        <span
+                                          key={tp.pid}
+                                          className={`pill ${tp.readiness === "full" ? "green" : tp.readiness === "partial" ? "amber" : "red"} mono`}
+                                          title={tp.warnings.join("；") || `PID ${tp.pid}`}
+                                        >
+                                          {tp.comm} · {tp.language.toUpperCase()}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  ) : (
+                                    <div className="mono" style={{ fontSize: 11, color: "var(--muted)", marginTop: 2 }}>
+                                      {s.containerName || (s.pids.length > 0 ? `PID ${s.pids.join(",")}` : "宿主机采集")}
+                                    </div>
+                                  )}
+                                </td>
                                 <td><span className="pill blue">{s.mode}</span></td>
                                 <td><span className={`pill ${s.status === "running" ? "green" : s.status === "stopped" ? "blue" : "amber"}`}>{s.status}</span></td>
                                 <td>
@@ -1108,6 +1156,7 @@ export default function App() {
       <SettingsModal
         open={settingsOpen}
         onClose={() => setSettingsOpen(false)}
+        appVersion={desktopState?.version}
         policy={policy}
         onPolicySaved={(p) => setPolicy(p)}
         onSimulated={async () => {

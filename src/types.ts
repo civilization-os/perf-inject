@@ -168,6 +168,14 @@ export interface InjectionRequest {
   policyOverride?: Partial<HealthGuardPolicy>;
 }
 
+export interface SessionProcessLanguage {
+  pid: number;
+  comm: string;
+  language: SupportedLanguage;
+  readiness: SymbolReadiness;
+  warnings: string[];
+}
+
 export interface InjectionSession {
   id: string;
   hostId: string;
@@ -176,6 +184,7 @@ export interface InjectionSession {
   containerName?: string;
   pids: number[];
   tids: number[];
+  targetProcesses?: SessionProcessLanguage[];
   sampleRateHz: number;
   remoteWorkDir: string;
   remoteAgentPid?: number;
@@ -216,6 +225,8 @@ export interface TargetMetricPoint {
   sessionId: string;
   pid: number;
   processName: string;
+  language?: SupportedLanguage;
+  readiness?: SymbolReadiness;
   cpuPercent: number;
   memMb: number;
   activeThreads: number;

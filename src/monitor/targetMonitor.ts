@@ -42,6 +42,8 @@ export class TargetMonitor {
     sessionId: string;
     pid: number;
     processName: string;
+    language?: TargetMetricPoint["language"];
+    readiness?: TargetMetricPoint["readiness"];
     cpuPercent: number;
     memMb: number;
     activeThreads: number;
@@ -101,6 +103,8 @@ export class TargetMonitor {
       sessionId: input.sessionId,
       pid: input.pid,
       processName: input.processName,
+      language: input.language,
+      readiness: input.readiness,
       cpuPercent: Number(input.cpuPercent.toFixed(1)),
       memMb: Number(input.memMb.toFixed(1)),
       activeThreads: input.activeThreads,

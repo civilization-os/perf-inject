@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Download, FolderOpen, Globe2, ShieldCheck, Trash2, Upload, X } from "lucide-react";
+import { Download, FolderOpen, Globe2, Info, ShieldCheck, Trash2, Upload, X } from "lucide-react";
 import {
   api,
   type BundleInfo,
@@ -12,6 +12,7 @@ import {
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
+  appVersion?: string;
   policy: HealthGuardPolicy | null;
   onPolicySaved: (p: HealthGuardPolicy) => void;
   onSimulated: () => Promise<void>;
@@ -19,7 +20,59 @@ interface SettingsModalProps {
   onBundlesChanged: () => void;
 }
 
-type SettingsTab = "proxy" | "bundles" | "guard";
+type SettingsTab = "proxy" | "bundles" | "guard" | "about";
+
+const SUPPORTED_LANGUAGE_MATRIX = [
+  {
+    language: "Go",
+    level: "原生级 (Full)",
+    badge: "green",
+    mechanism: ".gopclntab + Frame Pointer",
+    tips: "stripped 二进制通常也可直接还原 Go 函数调用链",
+  },
+  {
+    language: "C / C++ / Rust",
+    level: "原生级 (Full)",
+    badge: "green",
+    mechanism: "DWARF (.eh_frame) / Frame Pointer",
+    tips: "建议保留调试符号（或开启 -fno-omit-frame-pointer）",
+  },
+  {
+    language: "Python (CPython)",
+    level: "解释器级 (Full)",
+    badge: "green",
+    mechanism: "CPython 3.8–3.12+ 解释器与 C 扩展混合栈",
+    tips: "无需修改业务代码即可还原 Python 函数与底层 C 扩展栈",
+  },
+  {
+    language: "Java / Kotlin / Scala",
+    level: "参数配合 (Partial)",
+    badge: "amber",
+    mechanism: "JVM Frame Pointer + JIT perf-map",
+    tips: "强烈建议启动加 -XX:+PreserveFramePointer，否则 JIT 栈可能截断",
+  },
+  {
+    language: "Node.js (V8)",
+    level: "参数配合 (Partial)",
+    badge: "amber",
+    mechanism: "V8 perf-<pid>.map + libuv C++ 栈",
+    tips: "启动加 --perf-basic-prof 才可完整显示 JS 函数名",
+  },
+  {
+    language: "Ruby / PHP",
+    level: "解释器级 (Partial)",
+    badge: "amber",
+    mechanism: "MRI / Zend 解释器 Unwinder",
+    tips: "主流版本可见脚本函数；冷门版本仅见解释器底层 C 栈",
+  },
+  {
+    language: ".NET (CoreCLR)",
+    level: "受限支持 (Limited)",
+    badge: "red",
+    mechanism: "CoreCLR PerfMap + 原生运行时栈",
+    tips: "需配 COMPlus_PerfMapEnabled=1 且禁用 W^X 才可见托管方法",
+  },
+] as const;
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
@@ -29,6 +82,7 @@ function formatBytes(bytes: number): string {
 export function SettingsModal({
   open,
   onClose,
+  appVersion,
   policy,
   onPolicySaved,
   onSimulated,
@@ -152,6 +206,9 @@ export function SettingsModal({
             </button>
             <button className={`seg-btn ${tab === "guard" ? "active" : ""}`} onClick={() => setTab("guard")}>
               <ShieldCheck size={13.5} /> 看护策略与演练
+            </button>
+            <button className={`seg-btn ${tab === "about" ? "active" : ""}`} onClick={() => setTab("about")}>
+              <Info size={13.5} /> 关于与支持语言
             </button>
           </div>
         </div>
@@ -409,6 +466,51 @@ export function SettingsModal({
                     <Trash2 size={13} /> 清空全部数据与演练主机
                   </button>
                 </div>
+              </div>
+            </>
+          )}
+
+          {tab === "about" && (
+            <>
+              <div className="card">
+                <div className="card-title">
+                  <span>关于 PerfInject Desktop</span>
+                  <span className="pill green mono">v{appVersion || "1.0.2"}</span>
+                </div>
+                <p style={{ color: "var(--text-2)", margin: "0 0 10px" }}>
+                  面向长周期性能剖析（如 10 小时任务局部飙升归因）的轻量级 eBPF 热注入、健康度防抢占看护、火焰图看板与 AI MCP 桌面工具。
+                </p>
+                <div className="mono" style={{ fontSize: 11.5, color: "var(--muted)", display: "flex", flexDirection: "column", gap: 4 }}>
+                  <span>开源协议：MIT License</span>
+                  <span>代码仓库：https://github.com/civilization-os/perf-inject</span>
+                </div>
+              </div>
+
+              <div className="card">
+                <div className="card-title">
+                  <span>支持的运行语言与 eBPF 符号还原矩阵</span>
+                  <span className="pill blue">共 {SUPPORTED_LANGUAGE_MATRIX.length} 类运行时</span>
+                </div>
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>语言 / 运行时</th>
+                      <th>支持程度</th>
+                      <th>栈展开机制</th>
+                      <th>生产启动建议</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {SUPPORTED_LANGUAGE_MATRIX.map((row) => (
+                      <tr key={row.language}>
+                        <td><strong>{row.language}</strong></td>
+                        <td><span className={`pill ${row.badge}`}>{row.level}</span></td>
+                        <td className="mono" style={{ fontSize: 11 }}>{row.mechanism}</td>
+                        <td style={{ fontSize: 11.5, color: "var(--muted)" }}>{row.tips}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             </>
           )}
