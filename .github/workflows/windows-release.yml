@@ -37,10 +37,8 @@ jobs:
       - name: Install UI dependencies
         run: npm ci --prefix ui
 
-      - name: Build application
-        run: npm run build
-
-      - name: Package Windows installer
+      # desktop:dist runs the complete app build before invoking electron-builder.
+      - name: Build Windows installer
         run: npm run desktop:dist
 
       - name: Upload installer artifact
